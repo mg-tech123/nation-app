@@ -915,6 +915,8 @@ function AdminValidate({ orders, profiles, accountRequests, reload, flash, notif
   const pendingBoosters = profiles.filter((p) => p.role === "booster" && p.status === "pending");
   const pendingReqs = (accountRequests || []).filter((r) => r.status === "pending");
   const [expanded, setExpanded] = useState({});
+  const [tc, setTc] = useState(null);
+  useEffect(() => { fetchUsdRate().then(setTc); }, []);
 
   const validateReq = async (r) => {
     // desbloquear credenciales: copiar usuario/contraseña de la cuenta a la solicitud del cliente
@@ -987,7 +989,10 @@ function AdminValidate({ orders, profiles, accountRequests, reload, flash, notif
     const link = window.location.origin;
     const cuts = profiles.filter((p) => p.role === "booster" && p.status === "active").map((p) => Number(p.cut));
     const baseCut = cuts.length ? Math.min(...cuts) : 0.5;
-    const pay = Math.round(Number(o.price) * baseCut);
+    // Pago al booster: en USD → 50% del monto en dólares convertido al TC manual; en pesos → 50% del precio.
+    const pay = isUsdOrder(o)
+      ? Math.round(Number(o.usd_amount || 0) * baseCut * (Number(tc) || Number(o.fx_rate) || 0))
+      : Math.round(Number(o.price || 0) * baseCut);
     return [
       "🔥 *NUEVO SERVICIO DISPONIBLE* 🔥",
       "🏆 Eloboost Nation", "",
@@ -1206,7 +1211,7 @@ function AdminDash({ orders, profiles, reload, flash, notify, deleteOrder }) {
   const [detail, setDetail] = useState(null); // orden abierta en detalle
   const [blue, setBlue] = useState(null);
   const [tc, setTc] = useState(null);
-  useEffect(() => { fetchBlue().then(setBlue); fetchUsdRate().then(setTc); }, []);
+  useEffect(() => { fetchUsdRate().then(setBlue); fetchUsdRate().then(setTc); }, []);
 
   const monthKey = (d) => { if (!d) return null; const x = new Date(d); return x.getFullYear() + "-" + String(x.getMonth() + 1).padStart(2, "0"); };
   const monthLabel = (k) => { const [y, m] = k.split("-"); return new Date(y, m - 1, 1).toLocaleDateString("es-AR", { month: "long", year: "numeric" }); };
@@ -1475,7 +1480,7 @@ function NewOrderModal({ profiles, reload, flash, notify, onClose }) {
   const [currency, setCurrency] = useState("ars");
   const [usdManual, setUsdManual] = useState("");          // monto USD que se le cobra al cliente (PayPal)
   const [blue, setBlue] = useState(null); // contiene el dólar OFICIAL (conversión a USD + pago booster)
-  useEffect(() => { if (currency === "usd" && !blue) fetchBlue().then(setBlue); }, [currency]);
+  useEffect(() => { if (currency === "usd" && !blue) fetchUsdRate().then(setBlue); }, [currency]);
   const [assign, setAssign] = useState("");                // booster_id
   const [entryType, setEntryType] = useState("servicio");  // 'servicio' | 'devolucion'
   const [boosterPayManual, setBoosterPayManual] = useState(""); // pago al booster (para devoluciones)
@@ -1715,7 +1720,7 @@ function NewOrderModal({ profiles, reload, flash, notify, onClose }) {
       {currency === "usd" && (
         <div className="nop-field"><label>Monto cobrado en USD {blue ? `(sugerido: ${fmtUSD(Math.round((Number(finalPrice) / blue) * 100) / 100)})` : ""}</label>
           <input className="nop-input" type="number" step="0.01" value={usdManual} onChange={(e) => setUsdManual(e.target.value)} placeholder={blue ? String(Math.round((Number(finalPrice) / blue) * 100) / 100) : "USD"} />
-          <div className="nop-mini" style={{ marginTop: 6 }}>Lo que cobrás por PayPal. Si lo dejás vacío, se estima con el dólar blue{blue ? ` (${fmtARS(blue)})` : ""}. El pago al booster sale del precio en ARS.</div>
+          <div className="nop-mini" style={{ marginTop: 6 }}>Lo que cobrás por PayPal. Si lo dejás vacío, se estima con el tipo de cambio manual{blue ? ` (${fmtARS(blue)})` : " (cargalo en Contable)"}.</div>
         </div>
       )}
       </>}
@@ -1998,7 +2003,7 @@ function AdminBoosters({ orders, profiles, reload, flash, deleteUser, editUserAu
   const [editing, setEditing] = useState(null);
   const [noting, setNoting] = useState(null);
   const [blue, setBlue] = useState(null);
-  useEffect(() => { fetchBlue().then(setBlue); }, []);
+  useEffect(() => { fetchUsdRate().then(setBlue); }, []);
   const setCut = async (p, cut) => { await supabase.from("profiles").update({ cut }).eq("id", p.id); await reload(); flash(`Corte de ${p.full_name} → ${Math.round(cut * 100)}%`); };
   const setStatus = async (p, status) => { await supabase.from("profiles").update({ status }).eq("id", p.id); await reload(); flash(`${p.full_name}: ${status}`); };
   const setPayCcy = async (p, ccy) => { await supabase.from("profiles").update({ pay_currency: ccy }).eq("id", p.id); await reload(); flash(`${p.full_name} cobra en ${ccy === "usd" ? "USD" : "pesos"}`); };
@@ -2180,7 +2185,7 @@ function OrderModal({ o, onClose, onDelete, hideProfit, onEdited, flash, profile
   const boosters = (profiles || []).filter((p) => p.role === "booster" && (p.status === "active" || p.id === o.booster_id));
   const [blueRate, setBlueRate] = useState(null);
   const [tc, setTc] = useState(null);
-  useEffect(() => { if (o.currency === "usd") fetchBlue().then(setBlueRate); fetchUsdRate().then(setTc); }, []);
+  useEffect(() => { if (o.currency === "usd") fetchUsdRate().then(setBlueRate); fetchUsdRate().then(setTc); }, []);
   const assignedProf = (profiles || []).find((p) => p.id === o.booster_id);
   const [editing, setEditing] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -2424,7 +2429,6 @@ function AdminFinance({ orders, profiles, flash, reload }) {
   const mLabel = (k) => { if (!k || k === "all") return "Todo el histórico"; const [y, m] = k.split("-"); return new Date(y, m - 1, 1).toLocaleDateString("es-AR", { month: "long", year: "numeric" }); };
   const thisMonth = mKey(new Date());
   const [month, setMonth] = useState(thisMonth);
-  const [blue, setBlue] = useState(null);
   const [expenses, setExpenses] = useState([]);
   const [partners, setPartners] = useState([]);
   const [conversions, setConversions] = useState([]);
@@ -2454,7 +2458,8 @@ function AdminFinance({ orders, profiles, flash, reload }) {
     setOpenUsd(cfg?.saldo_ini_usd != null ? String(cfg.saldo_ini_usd) : "");
     setManualRate(cfg?.usd_rate != null ? String(cfg.usd_rate) : "");
   };
-  useEffect(() => { load(); fetchBlue().then(setBlue); }, []);
+  useEffect(() => { load(); }, []);
+  const blue = Number(manualRate) || 0; // único TC de la app (manual)
 
   const pct = Number(paypalPct || 0) / 100;
   // Cuánto pagarle al booster, en la moneda en la que cobra:
@@ -2622,24 +2627,17 @@ function AdminFinance({ orders, profiles, flash, reload }) {
       </select>
     </div>
 
-    {/* BLOQUE DE COTIZACIONES */}
+    {/* TIPO DE CAMBIO (único, manual) */}
     <div className="nop-card nop-panel" style={{ marginBottom: 16 }}>
-      <div style={{ display: "grid", gridTemplateColumns: mobile ? "1fr" : "1fr 1fr", gap: 16, alignItems: "center" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-          <div style={{ width: 40, height: 40, borderRadius: 10, background: "rgba(52,211,153,.12)", display: "flex", alignItems: "center", justifyContent: "center" }}><TrendingUp size={20} style={{ color: "var(--grn)" }} /></div>
-          <div>
-            <div className="nop-mini" style={{ textTransform: "uppercase", letterSpacing: .5 }}>Dólar blue (referencia)</div>
-            <div style={{ display: "flex", alignItems: "baseline", gap: 8 }}><b style={{ fontSize: 20, color: "var(--grn)" }}>{blue ? fmtARS(blue) : "…"}</b>
-              <button className="nop-linkbtn" style={{ display: "inline-flex", alignItems: "center", gap: 3, fontSize: 12 }} onClick={() => fetchBlue().then(setBlue)}><RefreshCw size={11} />actualizar</button></div>
-          </div>
-        </div>
-        <div style={{ borderLeft: mobile ? "none" : "1px solid var(--line)", borderTop: mobile ? "1px solid var(--line)" : "none", paddingLeft: mobile ? 0 : 16, paddingTop: mobile ? 12 : 0 }}>
-          <div className="nop-mini" style={{ textTransform: "uppercase", letterSpacing: .5, marginBottom: 6 }}>Tipo de cambio para pagar a boosters</div>
+      <div style={{ display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap" }}>
+        <div style={{ width: 42, height: 42, borderRadius: 10, background: "rgba(212,175,55,.12)", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}><TrendingUp size={21} style={{ color: "var(--gold)" }} /></div>
+        <div style={{ flex: 1, minWidth: 200 }}>
+          <div className="nop-mini" style={{ textTransform: "uppercase", letterSpacing: .5, marginBottom: 6 }}>Tipo de cambio (USD → pesos)</div>
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <input className="nop-input" type="number" value={manualRate} onChange={(e) => setManualRate(e.target.value)} placeholder={blue ? String(blue) : "ej: 1500"} style={{ width: 130, padding: "8px 10px", fontWeight: 700, color: "var(--gold)" }} />
+            <input className="nop-input" type="number" value={manualRate} onChange={(e) => setManualRate(e.target.value)} placeholder="ej: 1500" style={{ width: 140, padding: "8px 10px", fontWeight: 700, fontSize: 16, color: "var(--gold)" }} />
             <button className="nop-btn nop-btn-gold nop-btn-sm" disabled={busy} onClick={saveConfig}>Guardar</button>
           </div>
-          <div className="nop-mini" style={{ color: "var(--mut2)", marginTop: 6 }}>Convierte a pesos el pago de servicios cobrados en USD.</div>
+          <div className="nop-mini" style={{ color: "var(--mut2)", marginTop: 6 }}>Es el único tipo de cambio de la app: se usa para el pago a boosters, la conversión USD↔pesos de los servicios nuevos y el total unificado.</div>
         </div>
       </div>
     </div>
@@ -2648,7 +2646,7 @@ function AdminFinance({ orders, profiles, flash, reload }) {
     <div className="nop-grid-kpi" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", marginBottom: 8 }}>
       {KPI({ lbl: "Cuenta en PESOS", val: fmtARS(saldoArs), c: "var(--gold)", sub: "saldo real acumulado" })}
       {KPI({ lbl: "Cuenta en USD", val: fmtUSD(saldoUsd), c: "var(--grn)", sub: "neto, después de comisión" })}
-      {KPI({ lbl: "Total unificado", val: fmtARS(saldoUnificadoArs), c: "var(--cyan)", sub: blue ? `USD al blue ${fmtARS(blue)}` : "—" })}
+      {KPI({ lbl: "Total unificado", val: fmtARS(saldoUnificadoArs), c: "var(--cyan)", sub: blue ? `USD al TC ${fmtARS(blue)}` : "cargá el TC arriba" })}
     </div>
     <p className="nop-mini" style={{ marginBottom: 18 }}>Saldos acumulados de todo el histórico. Pesos y dólares no se mezclan; el total unificado es solo de referencia.</p>
 
@@ -2658,7 +2656,7 @@ function AdminFinance({ orders, profiles, flash, reload }) {
       <div className="nop-grid-kpi" style={{ gridTemplateColumns: mobile ? "repeat(2,1fr)" : "repeat(4,1fr)" }}>
         {KPI({ lbl: "Cobrado (pesos)", val: fmtARS(cobradoArs), c: "var(--gold)", sub: arsSvcCount + " servicios" + (arsOrders.length > arsSvcCount ? ` (+${arsOrders.length - arsSvcCount} cuenta)` : "") })}
         {KPI({ lbl: "Cobrado (USD neto)", val: fmtUSD(cobradoUsdNeto), c: "var(--grn)", sub: `bruto ${fmtUSD(cobradoUsdBruto)} · ${usdSvcCount} serv.` + (usdOrders.length > usdSvcCount ? ` (+${usdOrders.length - usdSvcCount} cuenta)` : "") })}
-        {KPI({ lbl: "Cobrado total", val: fmtARS(cobradoTotalArs), c: "var(--cyan)", sub: "en pesos (USD al blue del cobro)" })}
+        {KPI({ lbl: "Cobrado total", val: fmtARS(cobradoTotalArs), c: "var(--cyan)", sub: "en pesos (USD al TC manual)" })}
         {KPI({ lbl: "Servicios", val: monthDone.filter((o) => o.status === "completed" && !o.is_refund && o.service !== "cuenta").length, c: "var(--violet)", sub: `completados · ${monthDone.filter((o) => o.service === "cuenta").length} cuentas` })}
       </div>
       <div className="nop-finflow">
@@ -2678,7 +2676,7 @@ function AdminFinance({ orders, profiles, flash, reload }) {
         <div className="nop-field" style={{ marginBottom: 0 }}><label>Dólares a pasar</label>
           <input className="nop-input" type="number" value={coUsd} onChange={(e) => setCoUsd(e.target.value)} placeholder={saldoUsd > 0 ? String(Math.round(saldoUsd * 100) / 100) : "0"} /></div>
         <div className="nop-field" style={{ marginBottom: 0 }}><label>Tipo de cambio</label>
-          <input className="nop-input" type="number" value={coRate} onChange={(e) => setCoRate(e.target.value)} placeholder={blue ? String(blue) : "blue"} /></div>
+          <input className="nop-input" type="number" value={coRate} onChange={(e) => setCoRate(e.target.value)} placeholder={blue ? String(blue) : "TC"} /></div>
       </div>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 12, flexWrap: "wrap", gap: 10 }}>
         <span className="nop-mini">Recibís ≈ <b style={{ color: "var(--gold)" }}>{fmtARS(coArsIn)}</b></span>
@@ -2772,7 +2770,7 @@ function AdminFinance({ orders, profiles, flash, reload }) {
         <div className="nop-row2" style={{ alignItems: "end" }}>
           <div className="nop-field" style={{ marginBottom: 0 }}><label>Comisión PayPal (%) <span title="Se descuenta solo de los cobros en USD a clientes. No se aplica al pasar USD a pesos." style={{ cursor: "help", color: "var(--mut2)" }}>ⓘ</span></label>
             <input className="nop-input" type="number" value={paypalPct} onChange={(e) => setPaypalPct(e.target.value)} /></div>
-          <div className="nop-field" style={{ marginBottom: 0 }}><label>Dólar tarjeta <span title="Para gastos en USD (Netlify, Supabase). Incluí el dólar + impuestos. Vacío = blue ×1.6." style={{ cursor: "help", color: "var(--mut2)" }}>ⓘ</span></label>
+          <div className="nop-field" style={{ marginBottom: 0 }}><label>Dólar tarjeta <span title="Para gastos en USD (Netlify, Supabase). Incluí el dólar + impuestos. Vacío = TC ×1.6." style={{ cursor: "help", color: "var(--mut2)" }}>ⓘ</span></label>
             <input className="nop-input" type="number" value={tarjeta} onChange={(e) => setTarjeta(e.target.value)} placeholder={blue ? `auto: ${Math.round(blue * 1.6)}` : "auto"} /></div>
         </div>
         <button className="nop-btn nop-btn-gold nop-btn-sm" style={{ marginTop: 12 }} disabled={busy} onClick={saveConfig}><Check size={13} />Guardar configuración global</button>
@@ -2842,7 +2840,7 @@ function BoosterBoard({ profile, orders, reload, flash, notify }) {
   const [rate, setRate] = useState(null);
   const [fSvc, setFSvc] = useState("todos");
   const [fServer, setFServer] = useState(profile.pref_server || "todos");
-  useEffect(() => { fetchBlue().then(setBlue); fetchUsdRate().then(setRate); }, []);
+  useEffect(() => { fetchUsdRate().then(setBlue); fetchUsdRate().then(setRate); }, []);
 
   let open = orders.filter((o) => o.status === "available");
   if (fSvc !== "todos") open = open.filter((o) => o.service === fSvc);
@@ -3133,7 +3131,7 @@ function BoosterHist({ profile, orders }) {
   const earnedArs = done.filter((o) => !isUsdOrder(o)).reduce((a, o) => a + Number(o.booster_pay || 0), 0);
   const earnedUsd = done.filter((o) => isUsdOrder(o)).reduce((a, o) => a + Number(o.booster_pay || 0), 0);
   const [blue, setBlue] = useState(null);
-  useEffect(() => { if (profile.pay_currency === "usd") fetchBlue().then(setBlue); }, [profile.pay_currency]);
+  useEffect(() => { if (profile.pay_currency === "usd") fetchUsdRate().then(setBlue); }, [profile.pay_currency]);
   const rs = done.filter((o) => o.survey_rating).map((o) => o.survey_rating);
   const avg = rs.length ? (rs.reduce((a, c) => a + c, 0) / rs.length).toFixed(1) : "—";
   return <>
@@ -3144,7 +3142,7 @@ function BoosterHist({ profile, orders }) {
       <div className="nop-card nop-kpi"><div className="lbl"><Star size={13} style={{ color: "var(--violet)" }} />Reseña prom.</div><div className="val">{avg !== "—" ? avg + " ★" : "—"}</div></div>
     </div>
     <div className="nop-card nop-panel">
-      {profile.pay_currency === "usd" && <p className="nop-mini" style={{ marginBottom: 10 }}>Tu total está en USD (al blue{blue ? ` ${fmtARS(blue)}` : ""}). El detalle por servicio de la tabla se muestra en pesos.</p>}
+      {profile.pay_currency === "usd" && <p className="nop-mini" style={{ marginBottom: 10 }}>Tu total está en USD (al TC{blue ? ` ${fmtARS(blue)}` : ""}). El detalle por servicio de la tabla se muestra en pesos.</p>}
       {done.length === 0 ? <Empty icon={Trophy} title="Aún sin cierres" sub="Tus servicios finalizados se listan acá." />
         : <OrdersTable orders={done} hideProfit cols={["id", "cliente", "rank", "servicio", "pago", "rating"]} />}
     </div>
@@ -3292,7 +3290,7 @@ function ClientNew({ profile, reload, flash, notify, setTab }) {
     if ((server === "LAN" || server === "BR") && currency === "ars") setCurrency("usd");
   }, [server]);
   const [blue, setBlue] = useState(null); // contiene el dólar OFICIAL (conversión a USD + pago booster)
-  useEffect(() => { if (currency === "usd" && !blue) fetchBlue().then(setBlue); }, [currency]);
+  useEffect(() => { if (currency === "usd" && !blue) fetchUsdRate().then(setBlue); }, [currency]);
   const [file, setFile] = useState(null);
   const [busy, setBusy] = useState(false);
   // Codigo promocional
@@ -3491,10 +3489,12 @@ function ClientNew({ profile, reload, flash, notify, setTab }) {
       const up = await supabase.storage.from("comprobantes").upload(path, file, { upsert: false });
       if (up.error) throw up.error;
       const eloDetail = isElo ? `${rolOn && eloRoles.length ? "Rol: " + eloRoles.join("/") : "Sin rol fijo"}${champOn && champName ? ` · Campeón: ${champName}` : ""}${express ? " · ⚡ Express" : ""} · LP ${lp}` : "";
-      let fxRate = null, usdAmt = null;
+      let fxRate = null, usdAmt = null, priceRow = price;
       if (currency === "usd") {
         usdAmt = usdAmount;
-        fxRate = blue || (await fetchBlue());
+        fxRate = blue || (await fetchUsdRate());
+        // Precio en pesos-equivalente para los libros = USD × TC manual (único TC).
+        if (fxRate && usdAmt != null) priceRow = Math.round(usdAmt * fxRate);
       }
       const noTgt = isCoaching || isSingleMatch || isPlacements;
       const row = {
@@ -3509,7 +3509,7 @@ function ClientNew({ profile, reload, flash, notify, setTab }) {
           : isTft ? `TFT${coachAddon ? " · Coaching incluido" : ""}${roleChamp ? " · " + roleChamp : ""}`
           : isDuo ? `${roleChamp || "Sin preferencia"}${coachAddon ? " · Coaching incluido" : ""}`
           : isElo ? eloDetail : roleChamp,
-        notes, payment: currency === "ars" ? "Transferencia (pesos)" : "PayPal (USD)", price, status: "pending",
+        notes, payment: currency === "ars" ? "Transferencia (pesos)" : "PayPal (USD)", price: priceRow, status: "pending",
         receipt_path: path,
         pref_days: isElo ? null : days.join(", "), pref_times: isElo ? null : times.join(", "),
         acct_user: isElo ? acctUser : null, acct_pass: isElo ? acctPass : null,
@@ -4276,7 +4276,7 @@ function AdminClientAccounts({ accounts, accountRequests, reload, flash }) {
   const [showNew, setShowNew] = useState(false);
   const [edit, setEdit] = useState(null);
   const [blue, setBlue] = useState(null);
-  useEffect(() => { fetchBlue().then(setBlue); }, []);
+  useEffect(() => { fetchUsdRate().then(setBlue); }, []);
   const reqCount = (a) => (accountRequests || []).filter((r) => r.account_id === a.id && r.status === "pending").length;
   const del = async (a) => { if (!window.confirm(`¿Eliminar la cuenta "${a.summoner}"?`)) return; await supabase.from("game_accounts").delete().eq("id", a.id); await reload(); flash("Cuenta eliminada"); };
   const setStatus = async (a, status) => { await supabase.from("game_accounts").update({ status }).eq("id", a.id); await reload(); flash(status === "activa" ? "Cuenta publicada" : "Cuenta oculta"); };
@@ -4379,7 +4379,7 @@ function ClientAccountEditor({ a, onClose, reload, flash }) {
   const [coverPath] = useState(a?.cover_path || null);
   const [blue, setBlue] = useState(null);
   const [busy, setBusy] = useState(false);
-  useEffect(() => { fetchBlue().then(setBlue); }, []);
+  useEffect(() => { fetchUsdRate().then(setBlue); }, []);
   const rankStr = (r, d) => r === "Unranked" ? "Unranked" : r + (r !== "Master" ? " " + d : "");
   const previewUrl = coverFile ? URL.createObjectURL(coverFile) : accCoverUrl(coverPath);
   const usdSuggest = blue && priceArs ? Math.round((Number(priceArs) / blue) * 100) / 100 : null;
@@ -4550,7 +4550,7 @@ function ClientAccounts({ profile, accounts, accountRequests, reload, flash, not
   const [fLevel, setFLevel] = useState("todos");
   const [detail, setDetail] = useState(null);
   const [acquire, setAcquire] = useState(null);
-  useEffect(() => { fetchBlue().then(setBlue); }, []);
+  useEffect(() => { fetchUsdRate().then(setBlue); }, []);
 
   const norm = (s) => (s || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
   const consultar = (a) => {
