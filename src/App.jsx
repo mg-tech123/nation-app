@@ -4,10 +4,10 @@ import {
   Flag, Star, Users, TrendingUp, Wallet, Activity, ChevronRight, Trophy, MessageCircle,
   Search, X, ArrowRight, Crown, Zap, Hash, UserCheck, ShieldCheck, Trash2, Send,
   LifeBuoy, Copy, Eye, EyeOff, Upload, FileText, Gamepad2, Plus as PlusIc, Power, Headset, Phone, CalendarDays,
-  Settings, RefreshCw, Banknote, Tag,
+  Settings, RefreshCw, Banknote, Tag, ScrollText, UserPlus,
 } from "lucide-react";
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell } from "recharts";
-import { supabase } from "./supabaseClient";
+import { supabase, makeTempClient } from "./supabaseClient";
 
 /* ===================== dominio ===================== */
 const RANKS = ["Hierro", "Bronce", "Plata", "Oro", "Platino", "Esmeralda", "Diamante", "Master"];
@@ -298,6 +298,11 @@ function Stars({ value, onChange }) {
 }
 function Empty({ icon: Icon, title, sub }) { return <div className="nop-empty"><div className="ic"><Icon size={24} /></div><h3>{title}</h3><p>{sub}</p></div>; }
 
+/* ===================== super admin / logs ===================== */
+const SUPER_ADMIN_EMAIL = "contacto@eloboostnation.com";
+// Registra un evento en la tabla de logs (no bloquea ni falla nunca)
+function logEvent(action, detail) { try { supabase.rpc("log_event", { p_action: action, p_detail: detail || null }).then(() => {}, () => {}); } catch (e) {} }
+
 /* ===================== APP ===================== */
 export default function App() {
   const [session, setSession] = useState(null);
@@ -417,7 +422,7 @@ export default function App() {
 
   const deleteUser = async (u) => {
     const label = u.full_name || u.email || "el usuario";
-    const roleLbl = u.role === "booster" ? "booster" : "cliente";
+    const roleLbl = u.role === "booster" ? "booster" : u.role === "admin" ? "administrador" : "cliente";
 
     // seguridad: si es booster, verificar que no tenga trabajos en curso
     if (u.role === "booster") {
@@ -474,6 +479,7 @@ export default function App() {
       });
       if (error) { flash("Error: " + (error.message || "no se pudo actualizar")); return { ok: false }; }
       if (data?.error) { flash("Error: " + data.error); return { ok: false }; }
+      logEvent("credenciales_editadas", `${label}: ${[email && "email → " + email, password && "contraseña"].filter(Boolean).join(" · ")}`);
       await reload();
       flash(`${label} actualizado`);
       return { ok: true };
@@ -485,6 +491,7 @@ export default function App() {
 
   const logout = async () => {
     try { if (profile) localStorage.removeItem("nop_tab_" + profile.id); } catch (e) {}
+    try { await supabase.rpc("log_event", { p_action: "logout", p_detail: null }); } catch (e) {}
     await supabase.auth.signOut(); setProfile(null); setOrders([]); setNotifs([]); setProfiles([]); setTab("");
   };
 
@@ -530,7 +537,8 @@ export default function App() {
     }
   };
 
-  const ctx = { profile, orders, profiles, accounts, accountRequests, reload, flash, notify, deleteOrder, deleteUser, editUserAuth };
+  const isSuper = profile.role === "admin" && String(session?.user?.email || profile.email || "").toLowerCase() === SUPER_ADMIN_EMAIL;
+  const ctx = { profile, orders, profiles, accounts, accountRequests, reload, flash, notify, deleteOrder, deleteUser, editUserAuth, isSuper };
   const avatarColor = profile.role === "admin" ? "var(--gold)" : profile.role === "booster" ? "var(--cyan)" : "var(--violet)";
 
   return (
@@ -546,7 +554,7 @@ export default function App() {
             <span className="nop-avatar" style={{ background: avatarColor }}>{(profile.full_name || "?")[0]?.toUpperCase()}</span></button>
           <button className="nop-iconbtn" onClick={logout} title="Salir"><LogOut size={16} /></button>
         </div>
-        <Tabs role={profile.role} tab={tab} setTab={setTab} orders={orders} profiles={profiles} accountRequests={accountRequests} />
+        <Tabs role={profile.role} isSuper={isSuper} tab={tab} setTab={setTab} orders={orders} profiles={profiles} accountRequests={accountRequests} />
       </div></div>
 
       <div className="nop-shell"><div className="nop-page">
@@ -611,6 +619,7 @@ function ProfileModal({ profile, onClose, flash, reload }) {
     const { error } = await supabase.auth.updateUser({ password: pass });
     setBusy(false);
     if (error) { flash("No se pudo actualizar la contraseña."); return; }
+    logEvent("password_change");
     setPass(""); setPass2(""); flash("Contraseña actualizada."); onClose();
   };
   return <div className="nop-modal" onClick={onClose}><div className="nop-card nop-modalbox" onClick={(e) => e.stopPropagation()}>
@@ -685,6 +694,7 @@ function Auth() {
       if (mode === "login") {
         const { error } = await supabase.auth.signInWithPassword({ email, password: pass });
         if (error) throw error;
+        logEvent("login");
       } else if (mode === "signup") {
         if (!fullName) throw new Error("Ingresá tu nombre.");
         if (boosterSignup) {
@@ -800,6 +810,7 @@ function SetNewPassword({ onDone }) {
     const { error } = await supabase.auth.updateUser({ password: pass });
     setBusy(false);
     if (error) { setErr(error.message); return; }
+    logEvent("password_change", "recuperación por email");
     setOk("Contraseña actualizada. Entrando…");
     // limpiar hash/token de la URL y volver al home; la sesión de recovery
     // queda como sesión normal, así que la app entra directo al inicio.
@@ -832,7 +843,7 @@ function SetNewPassword({ onDone }) {
 }
 
 /* ===================== TABS ===================== */
-function Tabs({ role, tab, setTab, orders, profiles, accountRequests }) {
+function Tabs({ role, isSuper, tab, setTab, orders, profiles, accountRequests }) {
   const T = (id, label, Icon, badge) => (
     <button className={"nop-tab" + (tab === id ? " on" : "")} onClick={() => setTab(id)}>
       <Icon className="ic" size={16} />{label}{badge ? <span style={{ background: "var(--gold)", color: "#1a1305", borderRadius: 99, fontSize: 10, fontWeight: 700, padding: "1px 7px" }}>{badge}</span> : null}
@@ -849,6 +860,7 @@ function Tabs({ role, tab, setTab, orders, profiles, accountRequests }) {
       {T("promos", "Promos", Tag)}
       {T("finance", "Contable", Wallet)}
       {T("accounts", "Cuentas", Gamepad2)}
+      {isSuper && T("logs", "Logs", ScrollText)}
     </div>;
   }
   if (role === "booster") {
@@ -897,16 +909,219 @@ function AdminViews({ tab, setTab, ...ctx }) {
   if (tab === "promos") return <AdminPromos {...ctx} />;
   if (tab === "finance") return <AdminFinance {...ctx} />;
   if (tab === "accounts") return <AdminAccounts {...ctx} />;
+  if (tab === "logs" && ctx.isSuper) return <AdminLogs {...ctx} />;
   return <AdminValidate {...ctx} />;
 }
 function AdminUsers({ ...ctx }) {
   const [view, setView] = useState("clientes");
+  const v = view === "admins" && !ctx.isSuper ? "clientes" : view;
   return <>
-    <div className="nop-segwrap" style={{ maxWidth: 360, marginBottom: 18 }}>
-      <button type="button" className={"nop-seg" + (view === "clientes" ? " on" : "")} onClick={() => setView("clientes")}>Clientes</button>
-      <button type="button" className={"nop-seg" + (view === "boosters" ? " on" : "")} onClick={() => setView("boosters")}>Boosters</button>
+    <div className="nop-segwrap" style={{ maxWidth: ctx.isSuper ? 520 : 360, marginBottom: 18, gridTemplateColumns: ctx.isSuper ? "1fr 1fr 1fr" : "1fr 1fr" }}>
+      <button type="button" className={"nop-seg" + (v === "clientes" ? " on" : "")} onClick={() => setView("clientes")}>Clientes</button>
+      <button type="button" className={"nop-seg" + (v === "boosters" ? " on" : "")} onClick={() => setView("boosters")}>Boosters</button>
+      {ctx.isSuper && <button type="button" className={"nop-seg" + (v === "admins" ? " on" : "")} onClick={() => setView("admins")}>Admins</button>}
     </div>
-    {view === "clientes" ? <AdminClients {...ctx} /> : <AdminBoosters {...ctx} />}
+    {v === "clientes" ? <AdminClients {...ctx} /> : v === "boosters" ? <AdminBoosters {...ctx} /> : <AdminAdmins {...ctx} />}
+  </>;
+}
+
+/* ===== Usuarios › Admins (solo super admin) ===== */
+function AdminAdmins({ profiles, profile, reload, flash, deleteUser, editUserAuth }) {
+  const admins = (profiles || []).filter((p) => p.role === "admin")
+    .sort((a, b) => (String(b.email).toLowerCase() === SUPER_ADMIN_EMAIL) - (String(a.email).toLowerCase() === SUPER_ADMIN_EMAIL) || new Date(a.created_at || 0) - new Date(b.created_at || 0));
+  const [f, setF] = useState({ name: "", email: "", pass: "" });
+  const [busy, setBusy] = useState(false);
+  const [editing, setEditing] = useState(null);
+  const [showForm, setShowForm] = useState(false);
+  const up = (k, v) => setF((s) => ({ ...s, [k]: v }));
+  const isMain = (p) => String(p.email || "").toLowerCase() === SUPER_ADMIN_EMAIL;
+
+  const create = async () => {
+    const name = f.name.trim(), email = f.email.trim().toLowerCase();
+    if (!name || !email || f.pass.length < 6) { flash("Completá nombre, email y una contraseña de al menos 6 caracteres."); return; }
+    setBusy(true);
+    try {
+      // cliente temporal: crea el usuario sin cerrar la sesión del admin
+      const tmp = makeTempClient();
+      const { data, error } = await tmp.auth.signUp({ email, password: f.pass, options: { data: { full_name: name }, emailRedirectTo: window.location.origin + "/" } });
+      if (error) throw error;
+      if (!data.user || (data.user.identities && data.user.identities.length === 0)) throw new Error("Ese email ya tiene una cuenta. Si querés hacerlo admin, avisame y lo vemos.");
+      // el perfil lo crea la base al registrarse; esperamos a que exista y lo pasamos a admin
+      let okUpd = false;
+      for (let i = 0; i < 6 && !okUpd; i++) {
+        const { data: upd } = await supabase.from("profiles").update({ role: "admin", status: "active", full_name: name }).eq("id", data.user.id).select();
+        okUpd = !!(upd && upd.length && upd[0].role === "admin");
+        if (!okUpd) await new Promise((r) => setTimeout(r, 500));
+      }
+      try { await tmp.auth.signOut(); } catch (e) {}
+      if (!okUpd) throw new Error("El usuario se creó pero no se le pudo asignar el rol admin. ¿Corriste supabase_update_v13.sql?");
+      setF({ name: "", email: "", pass: "" }); setShowForm(false);
+      await reload();
+      flash(data.session ? `${name} ya es administrador.` : `${name} es administrador. Tiene que confirmar el email antes de entrar.`);
+    } catch (e) { flash("No se pudo crear: " + (e.message || "")); }
+    setBusy(false);
+  };
+  const toggleStatus = async (p) => {
+    const next = p.status === "disabled" ? "active" : "disabled";
+    if (next === "disabled" && !window.confirm(`¿Deshabilitar a ${p.full_name || p.email}? No va a poder entrar hasta que lo habilites.`)) return;
+    const { error } = await supabase.from("profiles").update({ status: next }).eq("id", p.id);
+    if (error) { flash("No se pudo actualizar."); return; }
+    await reload(); flash(next === "disabled" ? "Admin deshabilitado" : "Admin habilitado");
+  };
+
+  return <>
+    <div className="nop-sectionhead">
+      <div><h1 className="nop-h1">Administradores</h1>
+        <p className="nop-sub">Solo vos ves esta sección. Los admins ven toda la app salvo Logs, y no pueden cambiar el tipo de cambio.</p></div>
+      <button className="nop-btn nop-btn-gold" onClick={() => setShowForm((v) => !v)}>{showForm ? <X size={15} /> : <UserPlus size={15} />}{showForm ? "Cerrar" : "Nuevo admin"}</button>
+    </div>
+    {showForm && <div className="nop-card nop-panel" style={{ marginBottom: 16 }}>
+      <div className="nop-panel-h"><UserPlus size={15} style={{ color: "var(--gold)" }} />Crear administrador</div>
+      <div className="nop-row2">
+        <div className="nop-field"><label>Nombre</label><input className="nop-input" value={f.name} onChange={(e) => up("name", e.target.value)} placeholder="ej: Tomi" /></div>
+        <div className="nop-field"><label>Email</label><input className="nop-input" type="email" value={f.email} onChange={(e) => up("email", e.target.value)} placeholder="correo@ejemplo.com" /></div>
+      </div>
+      <div className="nop-field"><label>Contraseña</label><input className="nop-input" type="text" value={f.pass} onChange={(e) => up("pass", e.target.value)} placeholder="mínimo 6 caracteres" autoComplete="new-password" />
+        <div className="nop-mini" style={{ marginTop: 6 }}>Pasásela a la persona por un canal privado. Puede cambiarla después desde «Mi perfil».</div></div>
+      <button className="nop-btn nop-btn-gold nop-btn-sm" disabled={busy} onClick={create}><Check size={13} />{busy ? "Creando…" : "Crear administrador"}</button>
+    </div>}
+    <div className="nop-card nop-panel">
+      <div className="nop-tablewrap"><table className="nop-t">
+        <thead><tr><th>Nombre</th><th>Email</th><th>Alta</th><th>Estado</th><th>Acciones</th></tr></thead>
+        <tbody>{admins.map((p) => <tr key={p.id}>
+          <td><b>{p.full_name || "—"}</b>{isMain(p) && <span className="nop-svc" style={{ marginLeft: 8, color: "var(--gold)", borderColor: "var(--gold)", fontSize: 11 }}><Crown size={11} />Principal</span>}{p.id === profile.id && <span className="nop-mini"> (vos)</span>}</td>
+          <td className="nop-mini">{p.email || "—"}</td>
+          <td className="nop-mini">{p.created_at ? new Date(p.created_at).toLocaleDateString("es-AR") : "—"}</td>
+          <td><span className="nop-svc" style={{ fontSize: 11, color: p.status === "disabled" ? "var(--red)" : "var(--grn)", borderColor: "currentColor" }}>{p.status === "disabled" ? "Deshabilitado" : "Activo"}</span></td>
+          <td>{isMain(p) ? <span className="nop-mini">—</span> : <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <button className="nop-btn nop-btn-ghost nop-btn-sm" onClick={() => setEditing(p)}><Settings size={13} />Editar</button>
+            <button className="nop-btn nop-btn-ghost nop-btn-sm" onClick={() => toggleStatus(p)}><Power size={13} />{p.status === "disabled" ? "Habilitar" : "Deshabilitar"}</button>
+            <button className="nop-iconbtn" title="Eliminar" onClick={() => deleteUser(p)}><Trash2 size={13} /></button>
+          </div>}</td>
+        </tr>)}</tbody>
+      </table></div>
+    </div>
+    {editing && <EditAuthModal user={editing} onClose={() => setEditing(null)} onSave={editUserAuth} />}
+  </>;
+}
+
+/* ===== Logs (solo super admin) ===== */
+const LOG_CATS = {
+  sesion: { label: "Sesión", color: "var(--mut)" },
+  usuarios: { label: "Usuarios", color: "var(--violet)" },
+  pedidos: { label: "Pedidos", color: "var(--gold)" },
+  pagos: { label: "Pagos y contable", color: "var(--grn)" },
+  cuentas: { label: "Cuentas y promos", color: "var(--cyan)" },
+};
+const LOG_ACTIONS = {
+  login: ["Inicio de sesión", "sesion"], logout: ["Cierre de sesión", "sesion"], password_change: ["Cambio de contraseña", "sesion"],
+  registro: ["Registro", "usuarios"], booster_aprobado: ["Booster aprobado", "usuarios"], rol_cambiado: ["Cambio de rol", "usuarios"],
+  usuario_habilitado: ["Usuario habilitado", "usuarios"], usuario_deshabilitado: ["Usuario deshabilitado", "usuarios", true], estado_cambiado: ["Cambio de estado", "usuarios"],
+  corte_cambiado: ["Cambio de corte", "usuarios"], perfil_editado: ["Perfil editado", "usuarios"], credenciales_editadas: ["Credenciales editadas", "usuarios"],
+  usuario_eliminado: ["Usuario eliminado", "usuarios", true],
+  pedido_creado: ["Pedido creado", "pedidos"], pedido_validado: ["Pedido validado", "pedidos"], servicio_tomado: ["Servicio tomado", "pedidos"],
+  servicio_asignado: ["Servicio asignado", "pedidos"], servicio_reasignado: ["Servicio reasignado", "pedidos"], servicio_devuelto: ["Servicio devuelto", "pedidos"],
+  servicio_finalizado: ["Servicio finalizado", "pedidos"], pedido_editado: ["Pedido editado", "pedidos"], pedido_cancelado: ["Pedido cancelado", "pedidos", true],
+  pedido_eliminado: ["Pedido eliminado", "pedidos", true], resena: ["Reseña", "pedidos"],
+  pago_booster: ["Pago a booster", "pagos"], pago_revertido: ["Pago revertido", "pagos", true], movimiento_manual: ["Movimiento manual", "pagos"],
+  movimiento_eliminado: ["Movimiento eliminado", "pagos", true], tipo_cambio: ["Tipo de cambio", "pagos"],
+  venta_cuenta: ["Venta de cuenta", "cuentas"], compra_cuenta_solicitada: ["Compra de cuenta solicitada", "cuentas"], compra_cuenta_validada: ["Compra de cuenta validada", "cuentas"],
+  compra_cuenta_rechazada: ["Compra de cuenta rechazada", "cuentas", true], compra_cuenta_estado: ["Compra de cuenta (estado)", "cuentas"],
+  promo_creada: ["Promo creada", "cuentas"], promo_editada: ["Promo editada", "cuentas"], promo_eliminada: ["Promo eliminada", "cuentas", true],
+};
+const ROLE_LBL = { admin: "Admin", booster: "Booster", cliente: "Cliente" };
+function AdminLogs({ profiles, flash }) {
+  const PAGE = 200;
+  const [rows, setRows] = useState([]);
+  const [busy, setBusy] = useState(false);
+  const [more, setMore] = useState(false);
+  const [action, setAction] = useState("all");
+  const [actor, setActor] = useState("all");
+  const [from, setFrom] = useState("");
+  const [to, setTo] = useState("");
+  const [q, setQ] = useState("");
+
+  const query = (offset) => {
+    let qq = supabase.from("app_logs").select("*").order("created_at", { ascending: false }).range(offset, offset + PAGE - 1);
+    if (action.startsWith("cat:")) qq = qq.in("action", Object.keys(LOG_ACTIONS).filter((k) => LOG_ACTIONS[k][1] === action.slice(4)));
+    else if (action !== "all") qq = qq.eq("action", action);
+    if (actor === "sistema") qq = qq.is("actor_id", null);
+    else if (actor !== "all") qq = qq.eq("actor_id", actor);
+    if (from) qq = qq.gte("created_at", new Date(from + "T00:00:00").toISOString());
+    if (to) { const d = new Date(to + "T00:00:00"); d.setDate(d.getDate() + 1); qq = qq.lt("created_at", d.toISOString()); }
+    return qq;
+  };
+  const load = async (append) => {
+    setBusy(true);
+    const { data, error } = await query(append ? rows.length : 0);
+    setBusy(false);
+    if (error) { flash("No se pudieron leer los logs (¿corriste supabase_update_v13.sql?)"); return; }
+    setRows((r) => append ? [...r, ...(data || [])] : (data || []));
+    setMore((data || []).length === PAGE);
+  };
+  useEffect(() => { load(false); }, [action, actor, from, to]);
+
+  const people = (profiles || []).slice().sort((a, b) => String(a.full_name || a.email).localeCompare(String(b.full_name || b.email)));
+  const ql = q.trim().toLowerCase();
+  const shown = ql ? rows.filter((r) => [r.detail, r.actor_name, r.actor_email, r.entity_id && "#" + r.entity_id].filter(Boolean).some((x) => String(x).toLowerCase().includes(ql))) : rows;
+  const clear = () => { setAction("all"); setActor("all"); setFrom(""); setTo(""); setQ(""); };
+  const hasFilters = action !== "all" || actor !== "all" || from || to || q;
+
+  return <>
+    <div className="nop-sectionhead">
+      <div><h1 className="nop-h1">Logs</h1>
+        <p className="nop-sub">Registro de los cambios importantes de la página: quién hizo qué y cuándo. Solo vos ves esta pestaña.</p></div>
+      <button className="nop-btn nop-btn-ghost" disabled={busy} onClick={() => load(false)}><RefreshCw size={15} />Actualizar</button>
+    </div>
+    <div className="nop-card nop-panel" style={{ marginBottom: 14 }}>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: 10 }}>
+        <div className="nop-field" style={{ marginBottom: 0 }}><label>Acción</label>
+          <select className="nop-select" value={action} onChange={(e) => setAction(e.target.value)}>
+            <option value="all">Todas las acciones</option>
+            {Object.entries(LOG_CATS).map(([ck, c]) => <optgroup key={ck} label={c.label}>
+              <option value={"cat:" + ck}>Todo «{c.label}»</option>
+              {Object.entries(LOG_ACTIONS).filter(([, a]) => a[1] === ck).map(([k, a]) => <option key={k} value={k}>{a[0]}</option>)}
+            </optgroup>)}
+          </select></div>
+        <div className="nop-field" style={{ marginBottom: 0 }}><label>Usuario</label>
+          <select className="nop-select" value={actor} onChange={(e) => setActor(e.target.value)}>
+            <option value="all">Todos los usuarios</option>
+            <option value="sistema">Sistema / sin sesión</option>
+            {["admin", "booster", "cliente"].map((rk) => <optgroup key={rk} label={ROLE_LBL[rk] + "s"}>
+              {people.filter((p) => p.role === rk).map((p) => <option key={p.id} value={p.id}>{p.full_name || p.email}</option>)}
+            </optgroup>)}
+          </select></div>
+        <div className="nop-field" style={{ marginBottom: 0 }}><label>Desde</label><input className="nop-input" type="date" value={from} onChange={(e) => setFrom(e.target.value)} /></div>
+        <div className="nop-field" style={{ marginBottom: 0 }}><label>Hasta</label><input className="nop-input" type="date" value={to} onChange={(e) => setTo(e.target.value)} /></div>
+      </div>
+      <div style={{ display: "flex", gap: 10, marginTop: 10, alignItems: "center", flexWrap: "wrap" }}>
+        <div style={{ position: "relative", flex: 1, minWidth: 200 }}>
+          <Search size={14} style={{ position: "absolute", left: 10, top: "50%", transform: "translateY(-50%)", color: "var(--mut2)" }} />
+          <input className="nop-input" style={{ paddingLeft: 30 }} placeholder="Buscar en el detalle (#pedido, nombre, monto…)" value={q} onChange={(e) => setQ(e.target.value)} />
+        </div>
+        {hasFilters && <button className="nop-linkbtn" onClick={clear}>Limpiar filtros</button>}
+        <span className="nop-mini">{shown.length} {shown.length === 1 ? "registro" : "registros"}{more ? "+" : ""}</span>
+      </div>
+    </div>
+    <div className="nop-card nop-panel">
+      {shown.length === 0 ? <Empty icon={ScrollText} title={busy ? "Cargando…" : "Sin registros"} sub={hasFilters ? "Ningún registro coincide con los filtros." : "Los eventos van a aparecer acá a medida que pasen."} /> :
+        <div className="nop-tablewrap"><table className="nop-t">
+          <thead><tr><th>Fecha</th><th>Hora</th><th>Usuario</th><th>Acción</th><th>Detalle</th></tr></thead>
+          <tbody>{shown.map((r) => {
+            const A = LOG_ACTIONS[r.action] || [r.action, "sesion"];
+            const color = A[2] ? "var(--red)" : (LOG_CATS[A[1]] || LOG_CATS.sesion).color;
+            const d = new Date(r.created_at);
+            return <tr key={r.id}>
+              <td className="nop-mini" style={{ whiteSpace: "nowrap" }}>{d.toLocaleDateString("es-AR", { day: "2-digit", month: "2-digit", year: "numeric" })}</td>
+              <td className="nop-mini" style={{ whiteSpace: "nowrap" }}>{d.toLocaleTimeString("es-AR", { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })}</td>
+              <td style={{ minWidth: 150 }}><b style={{ fontSize: 13 }}>{r.actor_name || "Sistema"}</b>{r.actor_role && <span className="nop-mini"> · {ROLE_LBL[r.actor_role] || r.actor_role}</span>}{r.actor_email && <div className="nop-mini">{r.actor_email}</div>}</td>
+              <td><span className="nop-svc" style={{ fontSize: 11, color, borderColor: "currentColor", whiteSpace: "nowrap" }}>{A[0]}</span></td>
+              <td style={{ fontSize: 13, minWidth: 240 }}>{r.detail || <span className="nop-mini">—</span>}</td>
+            </tr>;
+          })}</tbody>
+        </table></div>}
+      {more && !ql && <button className="nop-btn nop-btn-ghost" style={{ width: "100%", marginTop: 12 }} disabled={busy} onClick={() => load(true)}>{busy ? "Cargando…" : "Cargar más"}</button>}
+    </div>
   </>;
 }
 
@@ -2437,7 +2652,7 @@ const LEDGER_KIND = {
   pago_booster: { label: "Pago booster", color: "var(--cyan)" },
   manual: { label: "Manual", color: "var(--violet)" },
 };
-function AdminFinance({ orders, profiles, flash, reload }) {
+function AdminFinance({ orders, profiles, flash, reload, isSuper }) {
   const mKey = (d) => { if (!d) return null; const x = typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d) ? new Date(d + "T12:00:00") : new Date(d); return x.getFullYear() + "-" + String(x.getMonth() + 1).padStart(2, "0"); };
   const mLabel = (k) => { if (!k || k === "all") return "Todo el histórico"; const [y, m] = k.split("-"); return new Date(y, m - 1, 1).toLocaleDateString("es-AR", { month: "long", year: "numeric" }); };
   const fmtDay = (d) => d ? new Date(String(d).length === 10 ? d + "T12:00:00" : d).toLocaleDateString("es-AR", { day: "2-digit", month: "2-digit", year: "numeric" }) : "—";
@@ -2636,8 +2851,9 @@ function AdminFinance({ orders, profiles, flash, reload }) {
         <div style={{ flex: 1, minWidth: 200 }}>
           <div className="nop-mini" style={{ textTransform: "uppercase", letterSpacing: .5, marginBottom: 6 }}>Tipo de cambio (USD → pesos)</div>
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <input className="nop-input" type="number" value={manualRate} onChange={(e) => setManualRate(e.target.value)} placeholder={String(DEFAULT_TC)} style={{ width: 140, padding: "8px 10px", fontWeight: 700, fontSize: 16, color: "var(--gold)" }} />
-            <button className="nop-btn nop-btn-gold nop-btn-sm" disabled={busy} onClick={saveRate}>Guardar</button>
+            <input className="nop-input" type="number" value={manualRate} disabled={!isSuper} onChange={(e) => setManualRate(e.target.value)} placeholder={String(DEFAULT_TC)} style={{ width: 140, padding: "8px 10px", fontWeight: 700, fontSize: 16, color: "var(--gold)", opacity: isSuper ? 1 : .8 }} />
+            {isSuper ? <button className="nop-btn nop-btn-gold nop-btn-sm" disabled={busy} onClick={saveRate}>Guardar</button>
+              : <span className="nop-mini">Solo el administrador principal puede cambiarlo.</span>}
           </div>
           <div className="nop-mini" style={{ color: "var(--mut2)", marginTop: 6 }}>Único tipo de cambio de la app. Los movimientos en USD se pasan a pesos con el valor vigente al momento de registrarse (cambiarlo no altera movimientos ya cargados).</div>
         </div>
