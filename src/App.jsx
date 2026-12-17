@@ -2424,146 +2424,122 @@ function PayBoosterModal({ o, prof, tc, onClose, onConfirm, onUnpay }) {
     </div>
   </div></div>;
 }
+/* ===================== CONTABLE =====================
+   Libro de movimientos (tabla fin_ledger, ver supabase_update_v12.sql).
+   - Ingreso automático: cuando un pedido pasa a "completado".
+     Se divide en dinero en CUENTA (lo que corresponde al booster) y POZO (ganancia del proyecto).
+   - Egreso automático: cuando se marca pagado al booster (sale de la cuenta).
+   - Movimientos manuales: comisiones, ajustes, retiros, etc.
+   Todo en pesos; lo cobrado/pagado en USD se convierte al TC vigente en ese momento. */
+const DEFAULT_TC = 1655;
+const LEDGER_KIND = {
+  ingreso: { label: "Ingreso", color: "var(--grn)" },
+  pago_booster: { label: "Pago booster", color: "var(--cyan)" },
+  manual: { label: "Manual", color: "var(--violet)" },
+};
 function AdminFinance({ orders, profiles, flash, reload }) {
-  const mKey = (d) => { if (!d) return null; const x = new Date(d); return x.getFullYear() + "-" + String(x.getMonth() + 1).padStart(2, "0"); };
+  const mKey = (d) => { if (!d) return null; const x = typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d) ? new Date(d + "T12:00:00") : new Date(d); return x.getFullYear() + "-" + String(x.getMonth() + 1).padStart(2, "0"); };
   const mLabel = (k) => { if (!k || k === "all") return "Todo el histórico"; const [y, m] = k.split("-"); return new Date(y, m - 1, 1).toLocaleDateString("es-AR", { month: "long", year: "numeric" }); };
+  const fmtDay = (d) => d ? new Date(String(d).length === 10 ? d + "T12:00:00" : d).toLocaleDateString("es-AR", { day: "2-digit", month: "2-digit", year: "numeric" }) : "—";
   const thisMonth = mKey(new Date());
-  const [month, setMonth] = useState(thisMonth);
-  const [expenses, setExpenses] = useState([]);
-  const [partners, setPartners] = useState([]);
-  const [conversions, setConversions] = useState([]);
-  const [adjustments, setAdjustments] = useState([]);
-  const [showSettings, setShowSettings] = useState(false);
-  const [paypalPct, setPaypalPct] = useState(3);
-  const [tarjeta, setTarjeta] = useState("");
-  const [openArs, setOpenArs] = useState("");
-  const [openUsd, setOpenUsd] = useState("");
+  const [ledger, setLedger] = useState([]);
+  const [loaded, setLoaded] = useState(false);
+  const [ledgerStart, setLedgerStart] = useState(null);
+  const [manualRate, setManualRate] = useState(String(DEFAULT_TC));
   const [busy, setBusy] = useState(false);
-  const [coUsd, setCoUsd] = useState("");
-  const [coRate, setCoRate] = useState("");
-  const [manualRate, setManualRate] = useState(""); // tipo de cambio manual USD→ARS (pago a boosters)
+  const [month, setMonth] = useState(thisMonth);
+  const [kindF, setKindF] = useState("all");
+  const [q, setQ] = useState("");
+  const [showForm, setShowForm] = useState(false);
+  const [showDetail, setShowDetail] = useState(() => { try { return localStorage.getItem("nop_fin_detail") !== "0"; } catch (e) { return true; } });
+  const toggleDetail = () => setShowDetail((v) => { try { localStorage.setItem("nop_fin_detail", v ? "0" : "1"); } catch (e) {} return !v; });
+  const [openBooster, setOpenBooster] = useState({});
+  const [payFor, setPayFor] = useState(null);
 
   const load = async () => {
-    const { data: ex } = await supabase.from("fin_expenses").select("*").order("created_at", { ascending: true });
-    setExpenses(ex || []);
-    const { data: cv } = await supabase.from("fin_conversions").select("*").order("created_at", { ascending: false });
-    setConversions(cv || []);
-    const { data: aj } = await supabase.from("fin_adjustments").select("*").order("created_at", { ascending: false });
-    setAdjustments(aj || []);
-    const { data: cfg } = await supabase.from("fin_config").select("*").eq("id", 1).maybeSingle();
-    setPartners((cfg?.partners) || [{ name: "Tomi", pct: 34 }, { name: "Collo", pct: 33 }, { name: "Nico", pct: 33 }]);
-    setPaypalPct(cfg?.paypal_pct ?? 3);
-    setTarjeta(cfg?.tarjeta_rate != null ? String(cfg.tarjeta_rate) : "");
-    setOpenArs(cfg?.saldo_ini_ars != null ? String(cfg.saldo_ini_ars) : "");
-    setOpenUsd(cfg?.saldo_ini_usd != null ? String(cfg.saldo_ini_usd) : "");
-    setManualRate(cfg?.usd_rate != null ? String(cfg.usd_rate) : "");
+    const { data: cfg } = await supabase.from("fin_config").select("usd_rate, ledger_start").eq("id", 1).maybeSingle();
+    setManualRate(cfg?.usd_rate != null ? String(cfg.usd_rate) : String(DEFAULT_TC));
+    setLedgerStart(cfg?.ledger_start || null);
+    const { data: led, error } = await supabase.from("fin_ledger").select("*").order("entry_date", { ascending: false }).order("id", { ascending: false });
+    if (error) flash("No se pudo leer el detalle contable (¿corriste supabase_update_v12.sql?)");
+    setLedger(led || []);
+    setLoaded(true);
   };
-  useEffect(() => { load(); }, []);
-  const blue = Number(manualRate) || 0; // único TC de la app (manual)
+  // se recarga cuando cambian los pedidos (completados / pagos los registra la base automáticamente)
+  useEffect(() => { load(); }, [orders]);
+  const tc = Number(manualRate) || DEFAULT_TC;
 
-  const pct = Number(paypalPct || 0) / 100;
-  // Cuánto pagarle al booster, en la moneda en la que cobra:
-  // - servicio en pesos → pesos.
-  // - servicio en USD + booster cobra USD → USD.
-  // - servicio en USD + booster cobra pesos → pesos, convertido con el TC manual.
-  const payDisplay = (o) => boosterPayableText(o, (profiles || []).find((p) => p.id === o.booster_id), Number(manualRate) || Number(blue) || 0);
-  const tarjetaRate = Number(tarjeta) || (blue ? Math.round(blue * 1.6) : 0);
-  // Pago al booster convertido a PESOS-equivalente para los totales contables (evita mezclar USD con ARS).
-  // USD → pesos con el fx congelado del pedido o, si no hay, el TC manual / blue.
-  const boosterPayArsEq = (o) => isUsdOrder(o)
-    ? Math.round(Number(o.booster_pay || 0) * (Number(manualRate) || Number(o.fx_rate) || Number(blue) || 0))
-    : Number(o.booster_pay || 0);
+  const saveRate = async () => {
+    if (!Number(manualRate)) { flash("Cargá un tipo de cambio válido."); return; }
+    setBusy(true);
+    const { error } = await supabase.from("fin_config").upsert({ id: 1, usd_rate: Number(manualRate), updated_at: new Date().toISOString() });
+    setBusy(false);
+    flash(error ? "No se pudo guardar el tipo de cambio." : "Tipo de cambio guardado.");
+  };
 
-  const isBilled = (o) => o.status === "available" || o.status === "in_progress" || o.status === "completed";
-  const billed = orders.filter(isBilled);
-  const completed = orders.filter((o) => o.status === "completed");
-  const isHistoric = (o) => o.client_name === "Histórico";
+  // ---- saldos (acumulado desde el reinicio) ----
+  const inBook = ledger.filter((r) => !r.off_balance);
+  // dinero en cuenta = saldo actual (siempre todo el histórico: es lo que se debe hoy)
+  const cuenta = inBook.reduce((a, r) => a + Number(r.cuenta_delta || 0), 0);
+  // pozo e ingresos: del mes elegido, o acumulado con "Todo el histórico"
+  const perBook = month === "all" ? inBook : inBook.filter((r) => mKey(r.entry_date) === month);
+  const pozo = perBook.reduce((a, r) => a + Number(r.pozo_delta || 0), 0);
+  const ingresosTot = perBook.filter((r) => r.kind === "ingreso").reduce((a, r) => a + Number(r.amount || 0), 0);
+  const pagadoBoosters = perBook.filter((r) => r.kind === "pago_booster").reduce((a, r) => a - Number(r.amount || 0), 0);
+
+  // ---- detalle filtrado ----
   const months = useMemo(() => {
     const s = new Set([thisMonth]);
-    billed.filter((o) => !isHistoric(o)).forEach((o) => { const k = mKey(o.created_at); if (k) s.add(k); });
-    conversions.forEach((c) => { if (c.month) s.add(c.month); });
+    ledger.forEach((r) => { const k = mKey(r.entry_date); if (k) s.add(k); });
     return ["all", ...Array.from(s).sort().reverse()];
-  }, [orders, conversions]);
-  // En un mes puntual NO cuentan los históricos; solo aparecen con "Todos".
-  const inMonth = (o) => month === "all" ? true : (!isHistoric(o) && mKey(o.created_at) === month);
-  const monthDone = billed.filter(inMonth);
-  // Pagos a boosters: SOLO servicios finalizados (completed) con booster.
-  const completedWithBooster = completed.filter((o) => o.booster_id);
-  const payPending = completedWithBooster.filter((o) => !o.booster_paid);
-  const payDoneThisMonth = completedWithBooster.filter((o) => o.booster_paid && mKey(o.booster_paid_at || o.completed_at) === month);
-  // Pagos futuros: servicios en proceso (no terminados) con booster asignado — deuda que se generará al finalizar.
-  const payFuture = orders.filter((o) => o.status === "in_progress" && o.booster_id).reduce((a, o) => a + boosterPayArsEq(o), 0);
+  }, [ledger]);
+  const ql = q.trim().toLowerCase();
+  const rows = ledger.filter((r) =>
+    (month === "all" || mKey(r.entry_date) === month) &&
+    (kindF === "all" || (kindF === "in" ? Number(r.amount) > 0 : kindF === "out" ? Number(r.amount) < 0 : r.kind === kindF)) &&
+    (!ql || [r.person, r.concept, r.order_id && "#" + r.order_id, svcOf(r.service)?.label].filter(Boolean).some((x) => String(x).toLowerCase().includes(ql)))
+  );
+  const perIn = rows.filter((r) => !r.off_balance && Number(r.amount) > 0).reduce((a, r) => a + Number(r.amount), 0);
+  const perOut = rows.filter((r) => !r.off_balance && Number(r.amount) < 0).reduce((a, r) => a + Number(r.amount), 0);
+  const perPozo = rows.filter((r) => !r.off_balance).reduce((a, r) => a + Number(r.pozo_delta || 0), 0);
 
-  // --- INGRESOS ---
-  const arsOrders = monthDone.filter((o) => (o.currency || "ars") === "ars");
-  const usdOrders = monthDone.filter((o) => o.currency === "usd");
-  const arsSvcCount = arsOrders.filter((o) => !o.is_refund && o.service !== "cuenta").length;
-  const usdSvcCount = usdOrders.filter((o) => !o.is_refund && o.service !== "cuenta").length;
-  const cobradoArs = arsOrders.reduce((a, o) => a + Number(o.price || 0), 0);
-  const cobradoUsdBruto = usdOrders.reduce((a, o) => a + Number(o.usd_amount || 0), 0);
-  const cobradoUsdNeto = cobradoUsdBruto * (1 - pct);
-  const cobradoTotalArs = monthDone.reduce((a, o) => a + Number(o.price || 0), 0);     // bruto ARS-equiv
-  const comisionesArs = usdOrders.reduce((a, o) => a + Number(o.price || 0) * pct, 0);   // 3% de la parte USD, en ARS-equiv
-
-  // --- BOOSTERS ---
-  const boostersTotal = monthDone.reduce((a, o) => a + boosterPayArsEq(o), 0);
-  const boostersPagado = monthDone.filter((o) => o.booster_paid).reduce((a, o) => a + boosterPayArsEq(o), 0);
-  const boostersDeuda = boostersTotal - boostersPagado;
-
-  // --- GASTOS ---
-  const pesoOf = (e) => e.currency === "pct" ? Math.round(Number(e.amount || 0) / 100 * cobradoTotalArs) : (e.currency === "usd" ? Number(e.amount || 0) * tarjetaRate : Number(e.amount || 0));
-  const monthExpenses = expenses.filter((e) => e.recurring || month === "all" || e.month === month);
-  const gastosTotal = monthExpenses.reduce((a, e) => a + pesoOf(e), 0);
-
-  // --- GANANCIA ---
-  const gananciaBruta = cobradoTotalArs - comisionesArs - boostersTotal;
-  const gananciaNeta = gananciaBruta - gastosTotal;
-  const pctSum = partners.reduce((a, p) => a + Number(p.pct || 0), 0);
-
-  // --- CUENTAS (histórico) ---
-  const allDone = billed;
-  const convArsIn = conversions.reduce((a, c) => a + Number(c.ars_in || 0), 0);
-  const convUsdOut = conversions.reduce((a, c) => a + Number(c.usd_out || 0), 0);
-  const adjArs = adjustments.filter((a) => (a.currency || "ars") === "ars").reduce((s, a) => s + Number(a.amount || 0), 0);
-  const adjUsd = adjustments.filter((a) => a.currency === "usd").reduce((s, a) => s + Number(a.amount || 0), 0);
-  const saldoArs = Number(openArs || 0)
-    + allDone.filter((o) => (o.currency || "ars") === "ars").reduce((a, o) => a + Number(o.price || 0), 0)
-    - allDone.filter((o) => o.booster_paid && (o.booster_paid_ccy || "ars") === "ars").reduce((a, o) => a + (o.booster_paid_ars != null ? Number(o.booster_paid_ars) : (isUsdOrder(o) ? 0 : Number(o.booster_pay || 0))), 0)
-    - expenses.filter((e) => e.currency !== "pct").reduce((a, e) => a + pesoOf(e), 0)
-    + convArsIn + adjArs;
-  const saldoUsd = Number(openUsd || 0)
-    + allDone.filter((o) => o.currency === "usd").reduce((a, o) => a + Number(o.usd_amount || 0) * (1 - pct), 0)
-    - allDone.filter((o) => o.booster_paid && o.booster_paid_ccy === "usd").reduce((a, o) => a + (o.booster_paid_usd != null ? Number(o.booster_paid_usd) : Number(o.booster_pay || 0)), 0)
-    - convUsdOut + adjUsd;
-  const saldoUnificadoArs = saldoArs + (blue ? saldoUsd * blue : 0);
-
-  // --- CIERRE USD -> PESOS ---
-  const coUsdNum = Number(coUsd) || (saldoUsd > 0 ? Math.round(saldoUsd * 100) / 100 : 0);
-  const coRateNum = Number(coRate) || Number(blue) || 0;
-  const coArsIn = Math.round(coUsdNum * coRateNum);
-  const doCloseout = async () => {
-    if (coUsdNum <= 0 || coRateNum <= 0) { flash("Cargá los dólares y el tipo de cambio."); return; }
-    setBusy(true);
-    const { error } = await supabase.from("fin_conversions").insert({ usd_out: coUsdNum, fee_pct: 0, rate: coRateNum, ars_in: coArsIn, month });
-    setBusy(false);
-    if (error) { flash("No se pudo registrar el cierre."); return; }
-    setCoUsd(""); setCoRate(""); await load(); flash(`Cierre registrado: ${fmtUSD(coUsdNum)} → ${fmtARS(coArsIn)}`);
+  const addManual = async (m) => {
+    const { error } = await supabase.from("fin_ledger").insert(m);
+    if (error) { flash("No se pudo guardar el movimiento: " + error.message); return false; }
+    await load(); flash("Movimiento registrado."); return true;
   };
-  const delConversion = async (id) => { await supabase.from("fin_conversions").delete().eq("id", id); await load(); };
-
-  const saveConfig = async () => {
-    setBusy(true);
-    const { error } = await supabase.from("fin_config").upsert({ id: 1, partners, paypal_pct: Number(paypalPct || 0), tarjeta_rate: tarjeta ? Number(tarjeta) : null, saldo_ini_ars: openArs ? Number(openArs) : 0, saldo_ini_usd: openUsd ? Number(openUsd) : 0, usd_rate: manualRate ? Number(manualRate) : null, updated_at: new Date().toISOString() });
-    setBusy(false);
-    flash(error ? "No se pudo guardar." : "Ajustes guardados.");
+  const delManual = async (r) => {
+    if (!window.confirm(`¿Eliminar el movimiento "${r.concept || "manual"}" de ${fmtARS(r.amount)}? No se puede deshacer.`)) return;
+    const { error } = await supabase.from("fin_ledger").delete().eq("id", r.id);
+    if (error) { flash("No se pudo eliminar."); return; }
+    await load(); flash("Movimiento eliminado.");
+  };
+  const exportCsv = () => {
+    const head = ["Fecha", "Tipo", "Pedido", "Servicio", "Persona", "Concepto", "Moneda original", "Monto original", "TC", "Monto (pesos)", "Cuenta", "Pozo", "Fuera de balance"];
+    const esc = (v) => { const s = v == null ? "" : String(v); return /[",;\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+    const lines = rows.map((r) => [fmtDay(r.entry_date), LEDGER_KIND[r.kind]?.label || r.kind, r.order_id ? "#" + r.order_id : "", r.service ? (svcOf(r.service)?.label || r.service) : "", r.person || "", r.concept || "", (r.currency || "ars").toUpperCase(), r.amount_orig ?? "", r.fx_rate ?? "", r.amount, r.cuenta_delta, r.pozo_delta, r.off_balance ? "sí" : ""].map(esc).join(","));
+    const blob = new Blob(["\ufeff" + [head.join(","), ...lines].join("\n")], { type: "text/csv;charset=utf-8" });
+    const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = `contable_${month === "all" ? "historico" : month}.csv`; a.click();
   };
 
-  const addAdjustment = async (amount, currency, note) => {
-    const { error } = await supabase.from("fin_adjustments").insert({ amount: Number(amount), currency, note: note || null });
-    if (error) { flash("No se pudo guardar el ajuste."); return; }
-    await load(); flash("Ajuste aplicado a la cuenta.");
-  };
-  const delAdjustment = async (id) => { await supabase.from("fin_adjustments").delete().eq("id", id); await load(); };
+  // ---- pagos pendientes a boosters (se mantiene) ----
+  const boosterPayArsEq = (o) => isUsdOrder(o) ? Math.round(Number(o.booster_pay || 0) * tc) : Number(o.booster_pay || 0);
+  const payDisplay = (o) => boosterPayableText(o, (profiles || []).find((p) => p.id === o.booster_id), tc);
+  const isPrev = (o) => ledgerStart && o.completed_at && new Date(o.completed_at) < new Date(ledgerStart);
+  const payPending = orders.filter((o) => o.status === "completed" && o.booster_id && !o.booster_paid && o.client_name !== "Histórico")
+    .sort((a, b) => new Date(a.completed_at || 0) - new Date(b.completed_at || 0));
+  const deudaTotal = payPending.reduce((a, o) => a + boosterPayArsEq(o), 0);
+  const deudaPrev = payPending.filter(isPrev).reduce((a, o) => a + boosterPayArsEq(o), 0);
+  const payGroups = Object.values(payPending.reduce((acc, o) => {
+    const k = o.booster_id;
+    if (!acc[k]) acc[k] = { id: k, name: o.booster_name || "—", prof: (profiles || []).find((p) => p.id === k), items: [], total: 0 };
+    acc[k].items.push(o); acc[k].total += boosterPayArsEq(o);
+    return acc;
+  }, {})).sort((a, b) => b.total - a.total);
+  // meta del pozo: US$800 al tipo de cambio vigente
+  const POZO_GOAL_USD = 800;
+  const pozoGoal = POZO_GOAL_USD * tc;
+  const pozoPct = pozoGoal > 0 ? Math.max(0, Math.min(100, (pozo / pozoGoal) * 100)) : 0;
 
   const uploadBoosterReceipt = async (o, file) => {
     if (!file) return;
@@ -2572,259 +2548,346 @@ function AdminFinance({ orders, profiles, flash, reload }) {
       const path = `pagos/${o.booster_id || "sin"}/${o.id}.${ext}`;
       const up = await supabase.storage.from("comprobantes").upload(path, file, { upsert: true });
       if (up.error) throw up.error;
-      await supabase.from("orders").update({ booster_receipt_path: path, booster_paid: true, booster_paid_at: new Date().toISOString(), booster_paid_ccy: "ars" }).eq("id", o.id);
-      o.booster_receipt_path = path; o.booster_paid = true; setBusy((b) => b);
-      flash(`Comprobante adjuntado al #${o.id} y pago marcado.`);
+      await supabase.from("orders").update({ booster_receipt_path: path }).eq("id", o.id);
+      flash(`Comprobante adjuntado al #${o.id}. Confirmá el monto pagado.`);
+      setPayFor({ ...o, booster_receipt_path: path });
+      if (reload) await reload();
     } catch (e) { flash("No se pudo subir el comprobante."); }
   };
-  const [payFor, setPayFor] = useState(null); // orden a marcar como pagada (abre modal)
-  // Revertir un pago (volver a pendiente) — directo, sin modal
   const unpay = async (o) => {
     await supabase.from("orders").update({ booster_paid: false, booster_paid_at: null, booster_paid_ccy: null, booster_paid_usd: null, booster_paid_ars: null }).eq("id", o.id);
-    flash(`Pago del #${o.id} marcado como pendiente`);
+    setPayFor(null);
+    flash(`Pago del #${o.id} vuelve a pendientes`);
     if (reload) await reload();
   };
-  // Confirmar/editar el pago: el monto ingresado REDEFINE el pago al booster y la ganancia.
-  // El monto del servicio (price / usd_amount) NUNCA cambia.
-  const confirmPay = async (o, ccy, amount) => {
-    const rate = Number(manualRate) || Number(blue) || 0;
-    const amt = Number(amount) || 0;
-    // Pago al booster expresado en la MONEDA DEL SERVICIO (para ganancia y para Pedidos)
+  // El monto ingresado REDEFINE el pago al booster y la ganancia del pedido (el precio no cambia).
+  const [payGroup, setPayGroup] = useState(null); // { name, prof, items, receipt }
+  const payPatch = (o, ccy, amt, extra) => {
     let payService;
-    if (isUsdOrder(o)) payService = ccy === "usd" ? amt : (rate ? Math.round((amt / rate) * 100) / 100 : amt);
-    else payService = ccy === "ars" ? amt : (rate ? Math.round(amt * rate) : amt);
+    if (isUsdOrder(o)) payService = ccy === "usd" ? amt : Math.round((amt / tc) * 100) / 100;
+    else payService = ccy === "ars" ? amt : Math.round(amt * tc);
     const svcAmount = isUsdOrder(o) ? Number(o.usd_amount || 0) : Number(o.price || 0);
     const newProfit = isUsdOrder(o) ? Math.round((svcAmount - payService) * 100) / 100 : Math.round(svcAmount - payService);
-    const patch = {
+    return { booster_paid: true, booster_paid_at: new Date().toISOString(), booster_paid_ccy: ccy,
+      booster_paid_usd: ccy === "usd" ? amt : null, booster_paid_ars: ccy === "ars" ? amt : null,
+      booster_pay: payService, profit: newProfit, ...(extra || {}) };
+  };
+  const uploadGroupReceipt = async (boosterId, file) => {
+    const ext = (file.name.split(".").pop() || "dat").toLowerCase();
+    const path = `pagos/${boosterId || "sin"}/lote-${Date.now()}.${ext}`;
+    const up = await supabase.storage.from("comprobantes").upload(path, file, { upsert: true });
+    if (up.error) throw up.error;
+    return path;
+  };
+  const openGroupWithReceipt = async (g, file) => {
+    if (!file) return;
+    try { const path = await uploadGroupReceipt(g.id, file); flash("Comprobante cargado. Confirmá el pago total."); setPayGroup({ ...g, receipt: path }); }
+    catch (e) { flash("No se pudo subir el comprobante."); }
+  };
+  // Paga todos los servicios del grupo: reparte el total proporcionalmente a lo que le toca por cada uno
+  const confirmPayGroup = async (g, ccy, parts, file) => {
+    let receipt = g.receipt || null;
+    if (file) { try { receipt = await uploadGroupReceipt(g.id, file); } catch (e) { flash("No se pudo subir el comprobante."); return; } }
+    let fails = 0;
+    for (const { o, amt } of parts) {
+      const { error } = await supabase.from("orders").update(payPatch(o, ccy, amt, receipt ? { booster_receipt_path: receipt } : null)).eq("id", o.id);
+      if (error) fails++;
+    }
+    setPayGroup(null);
+    const total = parts.reduce((a, x) => a + x.amt, 0);
+    flash(fails ? `Se registraron ${parts.length - fails} de ${parts.length} pagos (${fails} con error).` : `Pago a ${g.name} registrado: ${ccy === "usd" ? fmtUSD(total) : fmtARS(total)} por ${parts.length} servicios`);
+    if (reload) await reload();
+  };
+  const confirmPay = async (o, ccy, amount) => {
+    const amt = Number(amount) || 0;
+    let payService;
+    if (isUsdOrder(o)) payService = ccy === "usd" ? amt : Math.round((amt / tc) * 100) / 100;
+    else payService = ccy === "ars" ? amt : Math.round(amt * tc);
+    const svcAmount = isUsdOrder(o) ? Number(o.usd_amount || 0) : Number(o.price || 0);
+    const newProfit = isUsdOrder(o) ? Math.round((svcAmount - payService) * 100) / 100 : Math.round(svcAmount - payService);
+    const { error } = await supabase.from("orders").update({
       booster_paid: true, booster_paid_at: o.booster_paid_at || new Date().toISOString(),
       booster_paid_ccy: ccy, booster_paid_usd: ccy === "usd" ? amt : null, booster_paid_ars: ccy === "ars" ? amt : null,
       booster_pay: payService, profit: newProfit,
-    };
-    await supabase.from("orders").update(patch).eq("id", o.id);
+    }).eq("id", o.id);
     setPayFor(null);
-    flash(`Pago del #${o.id} actualizado (${ccy === "usd" ? fmtUSD(amt) : fmtARS(amt)})`);
+    if (error) { flash("No se pudo registrar el pago: " + error.message); return; }
+    flash(`Pago del #${o.id} registrado (${ccy === "usd" ? fmtUSD(amt) : fmtARS(amt)})`);
     if (reload) await reload();
   };
-  const togglePaid = (o, paid) => { if (paid) setPayFor(o); else unpay(o); };
-
-  const addExpense = async (label, amount, recurring, currency) => {
-    const { error } = await supabase.from("fin_expenses").insert({ label, amount: Number(amount), recurring, currency, month: recurring ? null : month });
-    if (error) { flash("No se pudo guardar el gasto."); return; }
-    await load();
-  };
-  const delExpense = async (id) => { await supabase.from("fin_expenses").delete().eq("id", id); await load(); };
-  const editExpense = async (id, amount) => { await supabase.from("fin_expenses").update({ amount: Number(amount) }).eq("id", id); await load(); };
 
   const mobile = useIsMobile();
   const KPI = ({ lbl, val, c, sub }) => <div className="nop-card nop-kpi"><div className="gl" style={{ background: c }} /><div className="lbl" style={{ color: "var(--mut)" }}>{lbl}</div><div className="val" style={{ color: c, whiteSpace: "normal", overflowWrap: "anywhere", fontSize: mobile ? 21 : undefined, lineHeight: 1.15 }}>{val}</div>{sub && <div className="delta">{sub}</div>}</div>;
+  const signed = (n, c) => { const v = Number(n || 0); if (!v) return <span className="nop-mini">—</span>; return <b style={{ color: c || (v > 0 ? "var(--grn)" : "var(--red)") }}>{v > 0 ? "+" : "−"}{fmtARS(Math.abs(v))}</b>; };
 
   return <>
     <div className="nop-sectionhead">
       <div><h1 className="nop-h1">Gestión contable</h1>
-        <p className="nop-sub">Saldos y movimientos. Elegí el período a la derecha.</p></div>
+        <p className="nop-sub">Pozo, dinero en cuenta y detalle de todos los movimientos{ledgerStart ? ` desde el ${fmtDay(ledgerStart)}` : ""}. Elegí el período a la derecha.</p></div>
       <select className="nop-select" style={{ width: "auto", minWidth: 170 }} value={month} onChange={(e) => setMonth(e.target.value)}>
         {months.map((k) => <option key={k} value={k}>{mLabel(k)}</option>)}
       </select>
     </div>
 
-    {/* TIPO DE CAMBIO (único, manual) */}
+    {/* TIPO DE CAMBIO */}
     <div className="nop-card nop-panel" style={{ marginBottom: 16 }}>
       <div style={{ display: "flex", alignItems: "center", gap: 14, flexWrap: "wrap" }}>
         <div style={{ width: 42, height: 42, borderRadius: 10, background: "rgba(212,175,55,.12)", display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0 }}><TrendingUp size={21} style={{ color: "var(--gold)" }} /></div>
         <div style={{ flex: 1, minWidth: 200 }}>
           <div className="nop-mini" style={{ textTransform: "uppercase", letterSpacing: .5, marginBottom: 6 }}>Tipo de cambio (USD → pesos)</div>
           <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-            <input className="nop-input" type="number" value={manualRate} onChange={(e) => setManualRate(e.target.value)} placeholder="ej: 1500" style={{ width: 140, padding: "8px 10px", fontWeight: 700, fontSize: 16, color: "var(--gold)" }} />
-            <button className="nop-btn nop-btn-gold nop-btn-sm" disabled={busy} onClick={saveConfig}>Guardar</button>
+            <input className="nop-input" type="number" value={manualRate} onChange={(e) => setManualRate(e.target.value)} placeholder={String(DEFAULT_TC)} style={{ width: 140, padding: "8px 10px", fontWeight: 700, fontSize: 16, color: "var(--gold)" }} />
+            <button className="nop-btn nop-btn-gold nop-btn-sm" disabled={busy} onClick={saveRate}>Guardar</button>
           </div>
-          <div className="nop-mini" style={{ color: "var(--mut2)", marginTop: 6 }}>Es el único tipo de cambio de la app: se usa para el pago a boosters, la conversión USD↔pesos de los servicios nuevos y el total unificado.</div>
+          <div className="nop-mini" style={{ color: "var(--mut2)", marginTop: 6 }}>Único tipo de cambio de la app. Los movimientos en USD se pasan a pesos con el valor vigente al momento de registrarse (cambiarlo no altera movimientos ya cargados).</div>
         </div>
       </div>
     </div>
 
-    {/* CUENTAS */}
-    <div className="nop-grid-kpi" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))", marginBottom: 8 }}>
-      {KPI({ lbl: "Cuenta en PESOS", val: fmtARS(saldoArs), c: "var(--gold)", sub: "saldo real acumulado" })}
-      {KPI({ lbl: "Cuenta en USD", val: fmtUSD(saldoUsd), c: "var(--grn)", sub: "neto, después de comisión" })}
-      {KPI({ lbl: "Total unificado", val: fmtARS(saldoUnificadoArs), c: "var(--cyan)", sub: blue ? `USD al TC ${fmtARS(blue)}` : "cargá el TC arriba" })}
+    {/* SALDOS */}
+    <div className="nop-grid-kpi" style={{ gridTemplateColumns: mobile ? "1fr" : "repeat(3, 1fr)", marginBottom: 8 }}>
+      {KPI({ lbl: month === "all" ? "Pozo acumulado" : "Pozo · " + mLabel(month), val: fmtARS(pozo), c: pozo >= 0 ? "var(--gold)" : "var(--red)", sub: <div style={{ marginTop: 4 }}>
+        <div style={{ height: 8, background: "var(--line)", borderRadius: 999, overflow: "hidden" }}>
+          <div style={{ height: "100%", width: pozoPct + "%", background: "linear-gradient(90deg, var(--gold), var(--amber))", borderRadius: 999, transition: "width .4s" }} />
+        </div>
+        <div style={{ display: "flex", justifyContent: "space-between", marginTop: 5, gap: 8 }}>
+          <span><b style={{ color: "var(--gold)" }}>{Math.floor(pozoPct)}%</b> de {fmtUSD(POZO_GOAL_USD)}</span>
+          <span>meta {fmtARS(pozoGoal)}</span>
+        </div>
+      </div> })}
+      {KPI({ lbl: "Dinero en cuenta", val: fmtARS(cuenta), c: "var(--cyan)", sub: "saldo actual pendiente de pagar a boosters" })}
+      {KPI({ lbl: month === "all" ? "Ingresos totales" : "Ingresos · " + mLabel(month), val: fmtARS(ingresosTot), c: "var(--grn)", sub: `${fmtARS(pagadoBoosters)} ya pagado a boosters` })}
     </div>
-    <p className="nop-mini" style={{ marginBottom: 18 }}>Saldos acumulados de todo el histórico. Pesos y dólares no se mezclan; el total unificado es solo de referencia.</p>
+    <p className="nop-mini" style={{ marginBottom: 18 }}>Cada servicio completado se divide en <b>cuenta</b> (lo que le corresponde al booster) y <b>pozo</b> (lo que queda para el proyecto). Al pagarle al booster, ese monto sale de la cuenta.</p>
 
-    {/* RESUMEN DEL MES */}
+    {/* DETALLE */}
     <div className="nop-card nop-panel" style={{ marginBottom: 14 }}>
-      <div className="nop-panel-h"><Activity size={15} style={{ color: "var(--gold)" }} />Resumen de {mLabel(month)}</div>
-      <div className="nop-grid-kpi" style={{ gridTemplateColumns: mobile ? "repeat(2,1fr)" : "repeat(4,1fr)" }}>
-        {KPI({ lbl: "Cobrado (pesos)", val: fmtARS(cobradoArs), c: "var(--gold)", sub: arsSvcCount + " servicios" + (arsOrders.length > arsSvcCount ? ` (+${arsOrders.length - arsSvcCount} cuenta)` : "") })}
-        {KPI({ lbl: "Cobrado (USD neto)", val: fmtUSD(cobradoUsdNeto), c: "var(--grn)", sub: `bruto ${fmtUSD(cobradoUsdBruto)} · ${usdSvcCount} serv.` + (usdOrders.length > usdSvcCount ? ` (+${usdOrders.length - usdSvcCount} cuenta)` : "") })}
-        {KPI({ lbl: "Cobrado total", val: fmtARS(cobradoTotalArs), c: "var(--cyan)", sub: "en pesos (USD al TC manual)" })}
-        {KPI({ lbl: "Servicios", val: monthDone.filter((o) => o.status === "completed" && !o.is_refund && o.service !== "cuenta").length, c: "var(--violet)", sub: `completados · ${monthDone.filter((o) => o.service === "cuenta").length} cuentas` })}
+      <div className="nop-panel-h" style={{ flexWrap: "wrap", marginBottom: showDetail ? undefined : 0 }}>
+        <button onClick={toggleDetail} style={{ display: "flex", alignItems: "center", gap: 8, background: "none", border: 0, padding: 0, color: "inherit", font: "inherit", cursor: "pointer" }}>
+          <ChevronRight size={17} style={{ transform: showDetail ? "rotate(90deg)" : "none", transition: ".2s", color: "var(--mut)" }} />
+          <FileText size={15} style={{ color: "var(--gold)" }} />Detalle de movimientos
+          {!showDetail && <span className="nop-mini" style={{ fontWeight: 400 }}>· {ledger.length} movimientos</span>}
+        </button>
+        {showDetail && <div style={{ marginLeft: "auto", display: "flex", gap: 8 }}>
+          <button className="nop-btn nop-btn-ghost nop-btn-sm" disabled={!rows.length} onClick={exportCsv}><FileText size={13} />CSV</button>
+          <button className="nop-btn nop-btn-gold nop-btn-sm" onClick={() => setShowForm((v) => !v)}>{showForm ? <X size={13} /> : <Plus size={13} />}{showForm ? "Cerrar" : "Movimiento manual"}</button>
+        </div>}
       </div>
-      <div className="nop-finflow">
-        <div className="row"><span>Cobrado total del mes (bruto)</span><b style={{ color: "var(--gold)" }}>{fmtARS(cobradoTotalArs)}</b></div>
-        <div className="row"><span>− Comisión PayPal ({paypalPct}% sobre USD)</span><b style={{ color: "var(--red)" }}>−{fmtARS(comisionesArs)}</b></div>
-        <div className="row"><span>− Pago a boosters ({fmtARS(boostersPagado)} pagado · {fmtARS(boostersDeuda)} pendiente)</span><b style={{ color: "var(--cyan)" }}>−{fmtARS(boostersTotal)}</b></div>
-        <div className="row"><span>− Gastos del mes</span><b style={{ color: "var(--red)" }}>−{fmtARS(gastosTotal)}</b></div>
-        <div className="row total"><span>Ganancia neta</span><b style={{ color: gananciaNeta >= 0 ? "var(--grn)" : "var(--red)" }}>{fmtARS(gananciaNeta)}</b></div>
-      </div>
-    </div>
-
-    {/* CIERRE USD -> PESOS */}
-    <div className="nop-card nop-panel" style={{ marginBottom: 14 }}>
-      <div className="nop-panel-h"><RefreshCw size={15} style={{ color: "var(--grn)" }} />Cierre de cuenta USD → pesos</div>
-      <p className="nop-mini" style={{ marginBottom: 12 }}>Una vez al mes, pasá los dólares de PayPal a pesos. Se suma a la cuenta en pesos (la transferencia no tiene comisión). Saldo USD actual: <b style={{ color: "var(--grn)" }}>{fmtUSD(saldoUsd)}</b>.</p>
-      <div className="nop-row2" style={{ alignItems: "end" }}>
-        <div className="nop-field" style={{ marginBottom: 0 }}><label>Dólares a pasar</label>
-          <input className="nop-input" type="number" value={coUsd} onChange={(e) => setCoUsd(e.target.value)} placeholder={saldoUsd > 0 ? String(Math.round(saldoUsd * 100) / 100) : "0"} /></div>
-        <div className="nop-field" style={{ marginBottom: 0 }}><label>Tipo de cambio</label>
-          <input className="nop-input" type="number" value={coRate} onChange={(e) => setCoRate(e.target.value)} placeholder={blue ? String(blue) : "TC"} /></div>
-      </div>
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 12, flexWrap: "wrap", gap: 10 }}>
-        <span className="nop-mini">Recibís ≈ <b style={{ color: "var(--gold)" }}>{fmtARS(coArsIn)}</b></span>
-        <button className="nop-btn nop-btn-grn nop-btn-sm" disabled={busy || saldoUsd <= 0} onClick={doCloseout}><RefreshCw size={13} />Registrar cierre</button>
-      </div>
-      {conversions.filter((c) => month === "all" || c.month === month).length > 0 && <div style={{ marginTop: 14, borderTop: "1px solid var(--line)", paddingTop: 10 }}>
-        <div className="nop-mini" style={{ marginBottom: 8 }}>Conversiones de {mLabel(month)}</div>
-        {conversions.filter((c) => month === "all" || c.month === month).map((c) => <div key={c.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, padding: "6px 0", fontSize: 12.5, color: "var(--mut)" }}>
-          <span>{new Date(c.created_at).toLocaleDateString("es-AR")} · {fmtUSD(c.usd_out)} → <b style={{ color: "var(--tx)" }}>{fmtARS(c.ars_in)}</b> <span className="nop-mini">(TC {fmtARS(c.rate)} · −{c.fee_pct}%)</span></span>
-          <button className="nop-iconbtn" onClick={() => delConversion(c.id)}><Trash2 size={13} /></button>
-        </div>)}
-      </div>}
-    </div>
-
-    <div className="nop-twocol" style={{ display: "grid", gridTemplateColumns: mobile ? "1fr" : "1fr 1fr", gap: 14, marginBottom: 14 }}>
-      {/* GASTOS */}
-      <ExpensesPanel month={month} mLabel={mLabel} monthExpenses={monthExpenses} onAdd={addExpense} onDel={delExpense} onEdit={editExpense} total={gastosTotal} pesoOf={pesoOf} tarjetaRate={tarjetaRate} />
-      {/* REPARTO */}
-      <div className="nop-card nop-panel">
-        <div className="nop-panel-h"><Users size={15} style={{ color: "var(--violet)" }} />Reparto entre socios</div>
-        <p className="nop-mini" style={{ marginBottom: 12 }}>Sobre la ganancia neta de {mLabel(month)}: <b style={{ color: "var(--grn)" }}>{fmtARS(gananciaNeta)}</b></p>
-        {partners.map((p, i) => <div key={i} style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 8 }}>
-          <input className="nop-input" style={{ flex: 1 }} value={p.name} onChange={(e) => setPartners(partners.map((x, j) => j === i ? { ...x, name: e.target.value } : x))} />
-          <input className="nop-input" type="number" style={{ width: 78 }} value={p.pct} onChange={(e) => setPartners(partners.map((x, j) => j === i ? { ...x, pct: Number(e.target.value) } : x))} />
-          <span className="nop-mini" style={{ width: 90, textAlign: "right" }}>{fmtARS(gananciaNeta * Number(p.pct || 0) / 100)}</span>
-        </div>)}
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: 6 }}>
-          <span className="nop-mini" style={{ color: pctSum === 100 ? "var(--grn)" : "var(--red)" }}>Suma: {pctSum}% {pctSum !== 100 ? "(debe dar 100%)" : "✓"}</span>
-          <div style={{ display: "flex", gap: 8 }}>
-            <button className="nop-btn nop-btn-ghost nop-btn-sm" onClick={() => setPartners([...partners, { name: "Socio", pct: 0 }])}><Plus size={13} />Socio</button>
-            <button className="nop-btn nop-btn-gold nop-btn-sm" disabled={busy} onClick={saveConfig}><Check size={13} />Guardar</button>
-          </div>
+      {showDetail && <>
+      {showForm && <ManualEntryForm tc={tc} onAdd={addManual} onDone={() => setShowForm(false)} />}
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", margin: "4px 0 12px" }}>
+        <select className="nop-select" style={{ width: "auto", minWidth: 150 }} value={kindF} onChange={(e) => setKindF(e.target.value)}>
+          <option value="all">Todos los tipos</option>
+          <option value="in">Solo entradas (+)</option>
+          <option value="out">Solo salidas (−)</option>
+          <option value="ingreso">Servicios completados</option>
+          <option value="pago_booster">Pagos a boosters</option>
+          <option value="manual">Manuales</option>
+        </select>
+        <div style={{ position: "relative", flex: 1, minWidth: 160 }}>
+          <Search size={14} style={{ position: "absolute", left: 10, top: "50%", transform: "translateY(-50%)", color: "var(--mut2)" }} />
+          <input className="nop-input" style={{ paddingLeft: 30 }} placeholder="Buscar persona, concepto o #pedido" value={q} onChange={(e) => setQ(e.target.value)} />
         </div>
       </div>
+      <div style={{ display: "flex", gap: 18, flexWrap: "wrap", fontSize: 12.5, color: "var(--mut)", marginBottom: 10 }}>
+        <span>Entradas: <b style={{ color: "var(--grn)" }}>{fmtARS(perIn)}</b></span>
+        <span>Salidas: <b style={{ color: "var(--red)" }}>−{fmtARS(Math.abs(perOut))}</b></span>
+        <span>Al pozo en el período: <b style={{ color: perPozo >= 0 ? "var(--gold)" : "var(--red)" }}>{fmtARS(perPozo)}</b></span>
+      </div>
+      {!loaded ? <p className="nop-mini">Cargando…</p> : rows.length === 0 ? <Empty icon={Wallet} title="Sin movimientos" sub={ledger.length ? "Ningún movimiento coincide con los filtros." : "Los servicios completados y los pagos a boosters van a aparecer acá automáticamente."} /> :
+        <div className="nop-tablewrap"><table className="nop-t">
+          <thead><tr><th>Fecha</th><th>Tipo</th><th>Concepto</th><th>Persona</th><th style={{ textAlign: "right" }}>Monto</th><th style={{ textAlign: "right" }}>Cuenta</th><th style={{ textAlign: "right" }}>Pozo</th><th></th></tr></thead>
+          <tbody>{rows.map((r) => {
+            const K = LEDGER_KIND[r.kind] || LEDGER_KIND.manual;
+            const ord = r.order_id ? orders.find((o) => o.id === r.order_id) : null;
+            const usdNote = r.currency === "usd" && r.amount_orig != null ? `${fmtUSD(r.amount_orig)} × ${fmtARS(r.fx_rate)}` : null;
+            return <tr key={r.id} style={{ opacity: r.off_balance ? .6 : 1 }}>
+              <td className="nop-mini" style={{ whiteSpace: "nowrap" }}>{fmtDay(r.entry_date)}</td>
+              <td><span className="nop-svc" style={{ color: K.color, borderColor: "currentColor", fontSize: 11 }}>{K.label}</span></td>
+              <td style={{ minWidth: 200 }}><div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                {r.order_id && <b style={{ color: "var(--mut)" }}>#{r.order_id}</b>}
+                {r.service && <SvcTag s={r.service} />}
+                <span style={{ fontSize: 12.5 }}>{r.concept || ""}</span>
+                {r.kind === "manual" && <span className="nop-mini">· {Number(r.cuenta_delta) ? "cuenta" : "pozo"}</span>}
+              </div>{r.off_balance && <div className="nop-mini" style={{ color: "var(--amber)" }}>Fuera de balance: el servicio se completó antes del reinicio</div>}</td>
+              <td style={{ fontSize: 13 }}>{r.person || "—"}</td>
+              <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>{signed(r.amount)}{usdNote && <div className="nop-mini">{usdNote}</div>}</td>
+              <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>{r.off_balance ? <span className="nop-mini">—</span> : signed(r.cuenta_delta, "var(--cyan)")}</td>
+              <td style={{ textAlign: "right", whiteSpace: "nowrap" }}>{r.off_balance ? <span className="nop-mini">—</span> : signed(r.pozo_delta, Number(r.pozo_delta) >= 0 ? "var(--gold)" : "var(--red)")}</td>
+              <td style={{ whiteSpace: "nowrap" }}>
+                {r.kind === "manual" && <button className="nop-iconbtn" title="Eliminar" onClick={() => delManual(r)}><Trash2 size={13} /></button>}
+                {r.kind === "pago_booster" && ord && <button className="nop-btn nop-btn-ghost nop-btn-sm" onClick={() => setPayFor(ord)}>Editar</button>}
+                {r.kind === "pago_booster" && ord?.booster_receipt_path && <button className="nop-iconbtn" title="Ver comprobante" onClick={() => openReceipt(ord.booster_receipt_path)}><Eye size={13} /></button>}
+              </td>
+            </tr>;
+          })}</tbody>
+        </table></div>}
+      </>}
     </div>
 
-    {/* PAGOS A BOOSTERS — pendientes siempre + pagados del mes */}
+    {/* PAGOS PENDIENTES A BOOSTERS */}
     <div className="nop-card nop-panel" style={{ marginBottom: 14 }}>
-      <div className="nop-panel-h"><Swords size={15} style={{ color: "var(--amber)" }} />Pagos pendientes a boosters <span className="nop-mini" style={{ marginLeft: "auto", fontWeight: 400 }}>Deuda total: <b style={{ color: "var(--amber)" }}>{fmtARS(payPending.reduce((a, o) => a + boosterPayArsEq(o), 0))}</b></span></div>
-      <p className="nop-mini" style={{ marginBottom: 12 }}>Servicios finalizados sin pagar. Aparecen acá hasta que los marques como pagados, sin importar el mes en que se hicieron.</p>
+      <div className="nop-panel-h"><Swords size={15} style={{ color: "var(--amber)" }} />Pagos pendientes a boosters <span className="nop-mini" style={{ marginLeft: "auto", fontWeight: 400 }}>Deuda total: <b style={{ color: "var(--amber)" }}>{fmtARS(deudaTotal)}</b></span></div>
+      <p className="nop-mini" style={{ marginBottom: 12 }}>Servicios finalizados sin pagar. Al marcarlos como pagados se registra la salida en el detalle.{deudaPrev > 0 && <> Incluye <b style={{ color: "var(--amber)" }}>{fmtARS(deudaPrev)}</b> de servicios previos al reinicio, que no están en el dinero en cuenta.</>}</p>
       {payPending.length === 0 ? <Empty icon={Check} title="No hay pagos pendientes" sub="Todos los servicios finalizados ya fueron pagados." /> :
-        <div className="nop-tablewrap"><table className="nop-t">
-          <thead><tr><th>#</th><th>Booster</th><th>Alias / CBU</th><th>Servicio</th><th>Finalizado</th><th>Pago booster</th><th>Acción</th></tr></thead>
-          <tbody>{payPending.map((o) => <tr key={o.id}>
-            <td>#{o.id}</td><td>{o.booster_name || "—"}</td>
-            <td className="nop-mini">{(profiles || []).find((p) => p.id === o.booster_id)?.cbu || "—"}</td>
-            <td><SvcTag s={o.service} /></td>
-            <td className="nop-mini">{o.completed_at ? new Date(o.completed_at).toLocaleDateString("es-AR") : "—"}</td>
-            <td style={{ color: "var(--cyan)" }}>{payDisplay(o)}</td>
-            <td><div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-              <button className="nop-btn nop-btn-gold nop-btn-sm" onClick={() => togglePaid(o, true)}><Check size={13} />Marcar pagado</button>
-              {o.booster_receipt_path
-                ? <button className="nop-btn nop-btn-ghost nop-btn-sm" onClick={() => openReceipt(o.booster_receipt_path)}><Eye size={13} />Ver</button>
-                : <label className="nop-btn nop-btn-ghost nop-btn-sm" style={{ cursor: "pointer" }}><Upload size={13} />Adjuntar<input type="file" accept="image/*,application/pdf" style={{ display: "none" }} onChange={(e) => uploadBoosterReceipt(o, e.target.files?.[0])} /></label>}
-            </div></td>
-          </tr>)}</tbody>
-        </table></div>}
+        <div style={{ display: "grid", gap: 10 }}>{payGroups.map((g) => {
+          const open = !!openBooster[g.id];
+          const usdPay = g.prof && g.prof.pay_currency === "usd";
+          return <div key={g.id} className="nop-card" style={{ background: "var(--bg2)", padding: 0, overflow: "hidden" }}>
+            <div onClick={() => setOpenBooster((s) => ({ ...s, [g.id]: !open }))} style={{ width: "100%", display: "flex", alignItems: "center", gap: 12, padding: "14px 16px", cursor: "pointer", flexWrap: "wrap" }}>
+              <ChevronRight size={17} style={{ transform: open ? "rotate(90deg)" : "none", transition: ".2s", color: "var(--mut)", flexShrink: 0 }} />
+              <div style={{ flex: 1, minWidth: 140 }}>
+                <b style={{ fontSize: 14 }}>{g.name}</b>
+                <div className="nop-mini">{g.items.length} {g.items.length === 1 ? "servicio" : "servicios"} · Alias/CBU: {g.prof?.cbu || "—"}{usdPay ? " · cobra en USD" : ""}</div>
+              </div>
+              <div style={{ textAlign: "right" }}>
+                <div className="nop-mini">A pagar</div>
+                <b className="nop-display" style={{ fontSize: 18, color: "var(--amber)" }}>{fmtARS(g.total)}</b>
+                {usdPay && <div className="nop-mini">≈ {fmtUSD(Math.round((g.total / tc) * 100) / 100)}</div>}
+              </div>
+              <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }} onClick={(e) => e.stopPropagation()}>
+                <button className="nop-btn nop-btn-gold nop-btn-sm" onClick={() => setPayGroup(g)}><Check size={13} />{g.items.length > 1 ? "Pagar todo" : "Marcar pagado"}</button>
+                <label className="nop-btn nop-btn-ghost nop-btn-sm" style={{ cursor: "pointer" }}><Upload size={13} />Adjuntar comprobante<input type="file" accept="image/*,application/pdf" style={{ display: "none" }} onChange={(e) => { openGroupWithReceipt(g, e.target.files?.[0]); e.target.value = ""; }} /></label>
+              </div>
+            </div>
+            {open && <div className="nop-tablewrap" style={{ borderTop: "1px solid var(--line)" }}><table className="nop-t">
+              <thead><tr><th>#</th><th>Servicio</th><th>Cliente</th><th>Finalizado</th><th>Pago booster</th><th>Acción</th></tr></thead>
+              <tbody>{g.items.map((o) => <tr key={o.id}>
+                <td>#{o.id}</td>
+                <td><SvcTag s={o.service} /></td>
+                <td style={{ fontSize: 13 }}>{o.client_name || "—"}</td>
+                <td className="nop-mini">{o.completed_at ? new Date(o.completed_at).toLocaleDateString("es-AR") : "—"}{isPrev(o) && <div style={{ color: "var(--amber)" }}>previo al reinicio</div>}</td>
+                <td style={{ color: "var(--cyan)" }}>{payDisplay(o)}</td>
+                <td><div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+                  <button className="nop-btn nop-btn-gold nop-btn-sm" onClick={() => setPayFor(o)}><Check size={13} />Marcar pagado</button>
+                  {o.booster_receipt_path
+                    ? <button className="nop-btn nop-btn-ghost nop-btn-sm" onClick={() => openReceipt(o.booster_receipt_path)}><Eye size={13} />Ver</button>
+                    : <label className="nop-btn nop-btn-ghost nop-btn-sm" style={{ cursor: "pointer" }}><Upload size={13} />Adjuntar<input type="file" accept="image/*,application/pdf" style={{ display: "none" }} onChange={(e) => uploadBoosterReceipt(o, e.target.files?.[0])} /></label>}
+                </div></td>
+              </tr>)}</tbody>
+            </table></div>}
+          </div>;
+        })}</div>}
     </div>
-
-    <div className="nop-card nop-panel" style={{ marginBottom: 14 }}>
-      <div className="nop-panel-h"><Check size={15} style={{ color: "var(--grn)" }} />Pagos realizados · {mLabel(month)} <span className="nop-mini" style={{ marginLeft: "auto", fontWeight: 400 }}>Total pagado: <b style={{ color: "var(--grn)" }}>{fmtARS(payDoneThisMonth.reduce((a, o) => a + boosterPayArsEq(o), 0))}</b> · Pagos futuros: <b style={{ color: "var(--amber)" }}>{fmtARS(payFuture)}</b></span></div>
-      {payDoneThisMonth.length === 0 ? <Empty icon={Wallet} title="Sin pagos este mes" sub="Los pagos marcados como realizados aparecen en el mes en que se pagaron." /> :
-        <div className="nop-tablewrap"><table className="nop-t">
-          <thead><tr><th>#</th><th>Booster</th><th>Servicio</th><th>Pagado el</th><th>Pago booster</th><th>Acción</th></tr></thead>
-          <tbody>{payDoneThisMonth.map((o) => <tr key={o.id}>
-            <td>#{o.id}</td><td>{o.booster_name || "—"}</td>
-            <td><SvcTag s={o.service} /></td>
-            <td className="nop-mini">{o.booster_paid_at ? new Date(o.booster_paid_at).toLocaleDateString("es-AR") : "—"}</td>
-            <td style={{ color: "var(--grn)" }}>{payDisplay(o)}</td>
-            <td><div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-              <button className="nop-btn nop-btn-ghost nop-btn-sm" onClick={() => setPayFor(o)}>Editar pago</button>
-              {o.booster_receipt_path && <button className="nop-btn nop-btn-ghost nop-btn-sm" onClick={() => openReceipt(o.booster_receipt_path)}><Eye size={13} />Ver</button>}
-            </div></td>
-          </tr>)}</tbody>
-        </table></div>}
-    </div>
-
-    {/* AJUSTES (global, colapsable) */}
-    <div className="nop-card nop-panel">
-      <button className="nop-acc-head" onClick={() => setShowSettings((v) => !v)}>
-        <span className="nop-panel-h" style={{ margin: 0 }}><Settings size={15} style={{ color: "var(--mut2)" }} />Ajustes contables (configuración global)</span>
-        <ChevronRight size={18} style={{ transform: showSettings ? "rotate(90deg)" : "none", transition: ".2s", color: "var(--mut)" }} />
-      </button>
-      {showSettings && <div style={{ marginTop: 14 }}>
-        <div className="nop-row2" style={{ alignItems: "end", marginBottom: 12 }}>
-          <div className="nop-field" style={{ marginBottom: 0 }}><label>Saldo inicial PESOS <span title="Lo que tenés hoy en la cuenta de pesos. Punto de partida; de acá en más se suma lo nuevo." style={{ cursor: "help", color: "var(--mut2)" }}>ⓘ</span></label>
-            <input className="nop-input" type="number" value={openArs} onChange={(e) => setOpenArs(e.target.value)} placeholder="$ actual en pesos" /></div>
-          <div className="nop-field" style={{ marginBottom: 0 }}><label>Saldo inicial USD <span title="Lo que tenés hoy en PayPal / dólares." style={{ cursor: "help", color: "var(--mut2)" }}>ⓘ</span></label>
-            <input className="nop-input" type="number" value={openUsd} onChange={(e) => setOpenUsd(e.target.value)} placeholder="US$ actual" /></div>
-        </div>
-        <div className="nop-row2" style={{ alignItems: "end" }}>
-          <div className="nop-field" style={{ marginBottom: 0 }}><label>Comisión PayPal (%) <span title="Se descuenta solo de los cobros en USD a clientes. No se aplica al pasar USD a pesos." style={{ cursor: "help", color: "var(--mut2)" }}>ⓘ</span></label>
-            <input className="nop-input" type="number" value={paypalPct} onChange={(e) => setPaypalPct(e.target.value)} /></div>
-          <div className="nop-field" style={{ marginBottom: 0 }}><label>Dólar tarjeta <span title="Para gastos en USD (Netlify, Supabase). Incluí el dólar + impuestos. Vacío = TC ×1.6." style={{ cursor: "help", color: "var(--mut2)" }}>ⓘ</span></label>
-            <input className="nop-input" type="number" value={tarjeta} onChange={(e) => setTarjeta(e.target.value)} placeholder={blue ? `auto: ${Math.round(blue * 1.6)}` : "auto"} /></div>
-        </div>
-        <button className="nop-btn nop-btn-gold nop-btn-sm" style={{ marginTop: 12 }} disabled={busy} onClick={saveConfig}><Check size={13} />Guardar configuración global</button>
-
-        <div style={{ borderTop: "1px solid var(--line)", marginTop: 18, paddingTop: 14 }}>
-          <div className="nop-panel-h"><Banknote size={15} style={{ color: "var(--gold)" }} />Ajustar saldo de la cuenta</div>
-          <p className="nop-mini" style={{ marginBottom: 12 }}>Sumá o restá un monto fijo a la cuenta (ej: una comisión de $75, un retiro, una corrección). Usá monto negativo para restar.</p>
-          <AdjustForm onAdd={addAdjustment} />
-          {adjustments.filter((a) => month === "all" || mKey(a.created_at) === month).length > 0 && <div style={{ marginTop: 12 }}>{adjustments.filter((a) => month === "all" || mKey(a.created_at) === month).map((a) => <div key={a.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, padding: "6px 0", fontSize: 12.5, color: "var(--mut)", borderBottom: "1px solid var(--line)" }}>
-            <span>{new Date(a.created_at).toLocaleDateString("es-AR")} · <b style={{ color: Number(a.amount) >= 0 ? "var(--grn)" : "var(--red)" }}>{Number(a.amount) >= 0 ? "+" : ""}{a.currency === "usd" ? fmtUSD(a.amount) : fmtARS(a.amount)}</b>{a.note ? ` · ${a.note}` : ""}</span>
-            <button className="nop-iconbtn" onClick={() => delAdjustment(a.id)}><Trash2 size={13} /></button>
-          </div>)}</div>}
-        </div>
-      </div>}
-    </div>
-    {payFor && <PayBoosterModal o={payFor} prof={(profiles || []).find((p) => p.id === payFor.booster_id)} tc={Number(manualRate) || Number(blue) || 0} onClose={() => setPayFor(null)} onConfirm={confirmPay} onUnpay={unpay} />}
+    {payGroup && <PayGroupModal g={payGroup} tc={tc} onClose={() => setPayGroup(null)} onConfirm={confirmPayGroup} />}
+    {payFor && <PayBoosterModal o={payFor} prof={(profiles || []).find((p) => p.id === payFor.booster_id)} tc={tc} onClose={() => setPayFor(null)} onConfirm={confirmPay} onUnpay={unpay} />}
   </>;
 }
-function AdjustForm({ onAdd }) {
-  const [amount, setAmount] = useState(""); const [ccy, setCcy] = useState("ars"); const [sign, setSign] = useState("-"); const [note, setNote] = useState("");
-  return <div>
-    <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-      <select className="nop-select" style={{ width: 80 }} value={sign} onChange={(e) => setSign(e.target.value)}><option value="-">Restar</option><option value="+">Sumar</option></select>
-      <input className="nop-input" type="number" style={{ width: 110 }} placeholder="monto" value={amount} onChange={(e) => setAmount(e.target.value)} />
-      <select className="nop-select" style={{ width: 90 }} value={ccy} onChange={(e) => setCcy(e.target.value)}><option value="ars">Pesos</option><option value="usd">USD</option></select>
-      <input className="nop-input" style={{ flex: 1, minWidth: 140 }} placeholder="Detalle (ej: comisión, retiro)" value={note} onChange={(e) => setNote(e.target.value)} />
+function PayGroupModal({ g, tc, onClose, onConfirm }) {
+  const defCcy = g.prof && g.prof.pay_currency === "usd" ? "usd" : "ars";
+  // lo que le corresponde por cada servicio, en la moneda elegida
+  const shareIn = (o, c) => {
+    const share = Number(o.booster_pay || 0);
+    if (isUsdOrder(o)) return c === "usd" ? share : Math.round(share * tc);
+    return c === "usd" ? Math.round((share / tc) * 100) / 100 : share;
+  };
+  const suggested = (c) => { const t = g.items.reduce((a, o) => a + shareIn(o, c), 0); return c === "usd" ? Math.round(t * 100) / 100 : Math.round(t); };
+  const [ccy, setCcy] = useState(defCcy);
+  const [amount, setAmount] = useState(String(suggested(defCcy)));
+  const [file, setFile] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const pick = (c) => { setCcy(c); setAmount(String(suggested(c))); };
+  const total = Number(amount) || 0;
+  // reparto proporcional del total entre los servicios (el último absorbe el redondeo)
+  const parts = (() => {
+    const base = g.items.map((o) => shareIn(o, ccy));
+    const sum = base.reduce((a, x) => a + x, 0);
+    const rnd = (x) => ccy === "usd" ? Math.round(x * 100) / 100 : Math.round(x);
+    let acc = 0;
+    return g.items.map((o, i) => {
+      const amt = i === g.items.length - 1 ? rnd(total - acc) : rnd(sum > 0 ? total * base[i] / sum : total / g.items.length);
+      acc += amt; return { o, amt };
+    });
+  })();
+  const fmt = (n) => ccy === "usd" ? fmtUSD(n) : fmtARS(n);
+  return <div className="nop-modal" onClick={onClose}><div className="nop-card nop-modalbox" style={{ maxWidth: 500 }} onClick={(e) => e.stopPropagation()}>
+    <div className="hd"><h3 style={{ margin: 0 }}>Pagar a {g.name}</h3><button className="nop-iconbtn" onClick={onClose}><X size={16} /></button></div>
+    <div className="bd">
+      <div className="nop-card" style={{ padding: 12, background: "var(--bg2)", marginBottom: 14 }}>
+        {parts.map(({ o, amt }) => <div key={o.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, padding: "4px 0" }}>
+          <span style={{ display: "flex", gap: 6, alignItems: "center" }}><b style={{ color: "var(--mut)" }}>#{o.id}</b><SvcTag s={o.service} /><span className="nop-mini">{o.client_name || ""}</span></span>
+          <b style={{ color: "var(--cyan)" }}>{fmt(amt)}</b>
+        </div>)}
+        <div style={{ display: "flex", justifyContent: "space-between", borderTop: "1px solid var(--line)", marginTop: 6, paddingTop: 8 }}><span className="nop-mini">Total ({g.items.length} servicios)</span><b style={{ color: "var(--amber)" }}>{fmt(total)}</b></div>
+      </div>
+      <div className="nop-field"><label>Moneda del pago</label>
+        <div className="nop-segwrap" style={{ gridTemplateColumns: "1fr 1fr" }}>
+          <button type="button" className={"nop-seg" + (ccy === "ars" ? " on" : "")} onClick={() => pick("ars")}>Pesos</button>
+          <button type="button" className={"nop-seg" + (ccy === "usd" ? " on" : "")} onClick={() => pick("usd")}>USD</button>
+        </div></div>
+      <div className="nop-field"><label>Monto total que le pagás ({ccy === "usd" ? "USD" : "pesos"})</label>
+        <input className="nop-input" type="number" value={amount} onChange={(e) => setAmount(e.target.value)} />
+        {total !== suggested(ccy) && <div className="nop-mini" style={{ marginTop: 6, color: "var(--amber)" }}>Le corresponde {fmt(suggested(ccy))}. La diferencia se reparte proporcionalmente entre los servicios.</div>}
+      </div>
+      <div className="nop-field"><label>Comprobante (uno solo para todo el pago)</label>
+        {g.receipt && !file ? <div className="nop-mini" style={{ color: "var(--grn)" }}>✓ Comprobante ya cargado</div> : null}
+        <label className="nop-btn nop-btn-ghost nop-btn-sm" style={{ cursor: "pointer", marginTop: 6 }}><Upload size={13} />{file ? file.name : (g.receipt ? "Reemplazar comprobante" : "Adjuntar comprobante")}<input type="file" accept="image/*,application/pdf" style={{ display: "none" }} onChange={(e) => setFile(e.target.files?.[0] || null)} /></label>
+      </div>
+      <div style={{ display: "flex", gap: 8 }}>
+        <button className="nop-btn nop-btn-ghost" style={{ flex: 1 }} onClick={onClose}>Cancelar</button>
+        <button className="nop-btn nop-btn-grn" style={{ flex: 1 }} disabled={busy || !total} onClick={async () => { setBusy(true); await onConfirm(g, ccy, parts, file); setBusy(false); }}><Check size={15} />{busy ? "Registrando…" : `Confirmar pago de ${fmt(total)}`}</button>
+      </div>
     </div>
-    <button className="nop-btn nop-btn-ghost nop-btn-sm" style={{ marginTop: 10 }} disabled={!amount} onClick={() => { onAdd((sign === "-" ? -1 : 1) * Math.abs(Number(amount)), ccy, note); setAmount(""); setNote(""); }}><Plus size={13} />Aplicar ajuste</button>
-  </div>;
+  </div></div>;
 }
-function ExpensesPanel({ month, mLabel, monthExpenses, onAdd, onDel, onEdit, total, pesoOf, tarjetaRate }) {
-  const [label, setLabel] = useState(""); const [amount, setAmount] = useState(""); const [recurring, setRecurring] = useState(true); const [ccy, setCcy] = useState("ars");
-  const unit = ccy === "pct" ? "%" : (ccy === "usd" ? "US$" : "$");
-  return <div className="nop-card nop-panel">
-    <div className="nop-panel-h"><FileText size={15} style={{ color: "var(--red)" }} />Costos y comisiones · {mLabel(month)}</div>
-    <p className="nop-mini" style={{ marginBottom: 12 }}>Creá un costo con nombre y elegí si es un <b>monto fijo</b> (pesos o USD) o un <b>porcentaje del cobrado del mes</b> (ej: comisión de un socio).</p>
-    {monthExpenses.length === 0 ? <p className="nop-mini" style={{ marginBottom: 12 }}>Sin costos cargados.</p> :
-      <div style={{ marginBottom: 12 }}>{monthExpenses.map((e) => <div key={e.id} style={{ display: "flex", gap: 8, alignItems: "center", padding: "7px 0", borderBottom: "1px solid var(--line)" }}>
-        <span style={{ flex: 1, fontSize: 13 }}>{e.label} <span className="nop-mini">· {e.recurring ? "fijo" : "puntual"}{e.currency === "usd" ? " · USD" : e.currency === "pct" ? " · % del cobrado" : ""}</span>{(e.currency === "usd" || e.currency === "pct") && <div className="nop-mini">≈ {fmtARS(pesoOf(e))}{e.currency === "usd" ? ` (al dólar tarjeta ${fmtARS(tarjetaRate)})` : " este mes"}</div>}</span>
-        <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-          <span className="nop-mini">{e.currency === "pct" ? "%" : e.currency === "usd" ? "US$" : "$"}</span>
-          <input className="nop-input" type="number" style={{ width: 90, padding: "6px 8px" }} defaultValue={e.amount} onBlur={(ev) => Number(ev.target.value) !== Number(e.amount) && onEdit(e.id, ev.target.value)} />
-        </div>
-        <button className="nop-iconbtn" onClick={() => onDel(e.id)}><Trash2 size={14} /></button>
-      </div>)}</div>}
-    <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 12 }}><b className="nop-mini">Total del mes (en pesos)</b><b style={{ color: "var(--red)" }}>{fmtARS(total)}</b></div>
-    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-      <input className="nop-input" style={{ flex: 1, minWidth: 110 }} placeholder="Nombre (ej: Netlify, Comisión socio)" value={label} onChange={(e) => setLabel(e.target.value)} />
-      <select className="nop-select" style={{ width: 130 }} value={ccy} onChange={(e) => setCcy(e.target.value)}><option value="ars">Monto pesos</option><option value="usd">Monto USD</option><option value="pct">% del cobrado</option></select>
-      <input className="nop-input" type="number" style={{ width: 90 }} placeholder={unit} value={amount} onChange={(e) => setAmount(e.target.value)} />
+function ManualEntryForm({ tc, onAdd, onDone }) {
+  const today = new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+  const [f, setF] = useState({ date: today, sign: "-", amount: "", ccy: "ars", concept: "", person: "", service: "", target: "pozo" });
+  const [busy, setBusy] = useState(false);
+  const up = (k, v) => setF((s) => ({ ...s, [k]: v }));
+  const amt = Math.abs(Number(f.amount) || 0);
+  const ars = f.ccy === "usd" ? Math.round(amt * tc) : amt;
+  const signedArs = (f.sign === "-" ? -1 : 1) * ars;
+  const submit = async () => {
+    if (!amt || !f.concept.trim()) return;
+    setBusy(true);
+    const ok = await onAdd({
+      entry_date: f.date || today, kind: "manual", service: f.service || null,
+      person: f.person.trim() || null, concept: f.concept.trim(),
+      currency: f.ccy, amount_orig: (f.sign === "-" ? -1 : 1) * amt, fx_rate: f.ccy === "usd" ? tc : null,
+      amount: signedArs,
+      cuenta_delta: f.target === "cuenta" ? signedArs : 0,
+      pozo_delta: f.target === "pozo" ? signedArs : 0,
+    });
+    setBusy(false);
+    if (ok) { setF((s) => ({ ...s, amount: "", concept: "", person: "" })); onDone && onDone(); }
+  };
+  return <div className="nop-card" style={{ padding: 14, background: "var(--bg2)", marginBottom: 14 }}>
+    <div className="nop-row2">
+      <div className="nop-field"><label>Tipo</label>
+        <div className="nop-segwrap" style={{ gridTemplateColumns: "1fr 1fr" }}>
+          <button type="button" className={"nop-seg" + (f.sign === "+" ? " on" : "")} style={{ minHeight: 0, padding: "10px 8px" }} onClick={() => up("sign", "+")}>+ Ingreso</button>
+          <button type="button" className={"nop-seg" + (f.sign === "-" ? " on" : "")} style={{ minHeight: 0, padding: "10px 8px" }} onClick={() => up("sign", "-")}>− Gasto</button>
+        </div></div>
+      <div className="nop-field"><label>Fecha</label><input className="nop-input" type="date" value={f.date} onChange={(e) => up("date", e.target.value)} /></div>
     </div>
-    <label style={{ display: "flex", gap: 8, alignItems: "center", margin: "10px 0", fontSize: 12.5, color: "var(--mut)", cursor: "pointer" }}>
-      <input type="checkbox" checked={recurring} onChange={(e) => setRecurring(e.target.checked)} /> Se repite todos los meses</label>
-    <button className="nop-btn nop-btn-ghost nop-btn-sm" disabled={!label || !amount} onClick={() => { onAdd(label, amount, recurring, ccy); setLabel(""); setAmount(""); }}><Plus size={13} />Agregar</button>
+    <div className="nop-row2">
+      <div className="nop-field"><label>Monto</label>
+        <div style={{ display: "flex", gap: 6 }}>
+          <input className="nop-input" type="number" min="0" value={f.amount} onChange={(e) => up("amount", e.target.value)} placeholder="0" />
+          <select className="nop-select" style={{ width: 96 }} value={f.ccy} onChange={(e) => up("ccy", e.target.value)}><option value="ars">Pesos</option><option value="usd">USD</option></select>
+        </div>
+        {f.ccy === "usd" && amt > 0 && <div className="nop-mini" style={{ marginTop: 5 }}>≈ {fmtARS(ars)} al TC {fmtARS(tc)}</div>}
+      </div>
+      <div className="nop-field"><label>Concepto</label><input className="nop-input" value={f.concept} onChange={(e) => up("concept", e.target.value)} placeholder="ej: comisión, Netlify, retiro" /></div>
+    </div>
+    <div className="nop-row2">
+      <div className="nop-field"><label>Persona</label><input className="nop-input" value={f.person} onChange={(e) => up("person", e.target.value)} placeholder="ej: Felipe" /></div>
+      <div className="nop-field"><label>Servicio (opcional)</label>
+        <select className="nop-select" value={f.service} onChange={(e) => up("service", e.target.value)}>
+          <option value="">— Ninguno —</option>
+          {Object.entries({ ...SERVICES, ...SERVICES_EXTRA }).map(([k, s]) => <option key={k} value={k}>{s.label}</option>)}
+        </select></div>
+    </div>
+    <div className="nop-field"><label>Afecta a</label>
+      <div className="nop-segwrap" style={{ gridTemplateColumns: "1fr 1fr" }}>
+        <button type="button" className={"nop-seg" + (f.target === "pozo" ? " on" : "")} style={{ minHeight: 0, padding: "10px 8px" }} onClick={() => up("target", "pozo")}>Pozo (proyecto)</button>
+        <button type="button" className={"nop-seg" + (f.target === "cuenta" ? " on" : "")} style={{ minHeight: 0, padding: "10px 8px" }} onClick={() => up("target", "cuenta")}>Cuenta (boosters)</button>
+      </div></div>
+    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+      <span className="nop-mini">Se registra: <b style={{ color: signedArs >= 0 ? "var(--grn)" : "var(--red)" }}>{signedArs >= 0 ? "+" : "−"}{fmtARS(Math.abs(signedArs))}</b> en {f.target === "pozo" ? "el pozo" : "la cuenta"}</span>
+      <button className="nop-btn nop-btn-gold nop-btn-sm" disabled={busy || !amt || !f.concept.trim()} onClick={submit}><Check size={13} />{busy ? "Guardando…" : "Registrar movimiento"}</button>
+    </div>
   </div>;
 }
 
