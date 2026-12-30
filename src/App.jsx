@@ -46,12 +46,13 @@ const PREF_DAYS = ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"];
 const PREF_TIMES = ["Mañana", "Tarde", "Noche"];
 
 // Precios por división (Hierro → Esmeralda: mismo precio para las 4 divisiones)
-const PRICE_DIV_ARS = { Hierro: 2400, Bronce: 3600, Plata: 4800, Oro: 6000, Platino: 7200, Esmeralda: 9600 };
-// Precios USD fijos (tabla base +5%)
-const PRICE_DIV_USD = { Hierro: 2.52, Bronce: 3.15, Plata: 4.41, Oro: 5.04, Platino: 6.93, Esmeralda: 9.45 };
-// Diamante: precio escalonado según la división actual
-const PRICE_DIAMANTE_ARS = { IV: 12000, III: 14400, II: 18000, I: 18000 };
-const PRICE_DIAMANTE_USD = { IV: 12.6, III: 15.12, II: 18.9, I: 18.9 };
+// Dic-2026: +15% sobre la tabla anterior (ARS 2400/3600/4800/6000/7200/9600 · Diamante 12000/14400/18000/18000).
+const PRICE_DIV_ARS = { Hierro: 2760, Bronce: 4140, Plata: 5520, Oro: 6900, Platino: 8280, Esmeralda: 11040 };
+// Precios USD fijos (dic-2026: +15% sobre 2.52/3.15/4.41/5.04/6.93/9.45)
+const PRICE_DIV_USD = { Hierro: 2.9, Bronce: 3.62, Plata: 5.07, Oro: 5.8, Platino: 7.97, Esmeralda: 10.87 };
+// Diamante: precio escalonado según la división actual (dic-2026: +15%; USD antes 12.6/15.12/18.9/18.9)
+const PRICE_DIAMANTE_ARS = { IV: 13800, III: 16560, II: 20700, I: 20700 };
+const PRICE_DIAMANTE_USD = { IV: 14.49, III: 17.39, II: 21.74, I: 21.74 };
 const LANES = ["Top", "Jungla", "Mid", "ADC", "Support"];
 const COACHING_PRICE = { 1: 15000, 3: 35000, 5: 50000 };
 // Single Match: precio por partida según la liga (ascendente Hierro→Master)
@@ -159,6 +160,77 @@ function estimateBase(cur, curD, tgt, tgtD) {
   }
   return { ars, usd };
 }
+
+/* ===== Recargo por LP y descuento por volumen (boosteos: Eloboost, DuoBoost, TFT) ===== */
+// Recargo por LP: 20 LP o más es el precio base; cada 2 LP menos suma un 5%.
+const LP_STEP_PCT = 5;
+const LP_OPTIONS = [
+  { v: "20+", label: "20 LP o más" },
+  { v: "18-19", label: "18–19 LP" },
+  { v: "16-17", label: "16–17 LP" },
+  { v: "14-15", label: "14–15 LP" },
+  { v: "12-13", label: "12–13 LP" },
+  { v: "10-11", label: "10–11 LP" },
+];
+// Recargo % según el LP elegido. Acepta también los valores viejos ("+15", "+20", "+25").
+function lpSurchargePct(lp) {
+  const m = String(lp || "").match(/\d+/);               // primer número: "18-19" → 18, "+15" → 15
+  const n = m ? parseInt(m[0], 10) : 0;
+  if (!n || n >= 20) return 0;
+  return Math.ceil((20 - n) / 2) * LP_STEP_PCT;
+}
+// Pasa un valor viejo del selector ("+15", "+20", "+25") al rango nuevo.
+function normalizeLp(lp) {
+  if (LP_OPTIONS.some((o) => o.v === lp)) return lp;
+  const pct = lpSurchargePct(lp);
+  return LP_OPTIONS[Math.min(LP_OPTIONS.length - 1, pct / LP_STEP_PCT)].v;
+}
+// Descuento por volumen según cuántas divisiones se contratan (de mayor a menor).
+const VOLUME_TIERS = [
+  { min: 8, pct: 15, label: "2 ligas completas", short: "8+ divisiones" },
+  { min: 4, pct: 10, label: "una liga completa", short: "4+ divisiones" },
+  { min: 3, pct: 5, label: "3 divisiones", short: "3 divisiones" },
+];
+function volumeTier(divs) { return VOLUME_TIERS.find((t) => divs >= t.min) || null; }
+// Próximo escalón de descuento (o null si ya tiene el máximo).
+function nextVolumeTier(divs) {
+  const t = [...VOLUME_TIERS].reverse().find((x) => divs < x.min);
+  return t ? { ...t, need: t.min - divs } : null;
+}
+const round100 = (n) => Math.round(n / 100) * 100;
+const round2 = (n) => Math.round(n * 100) / 100;
+// Cotización completa de un boosteo por divisiones. Orden: precio por división (ya con +15%)
+// → recargos del servicio → recargo por LP → descuento por volumen. El código promo va aparte, al final.
+// El descuento por volumen queda dentro del precio, así que el pago al booster (corte × precio) lo reparte.
+function boostQuote({ service, cur, curD, tgt, tgtD, lp, coachAddon, eloRoles, rolOn, champOn, express }) {
+  const divs = Math.max(0, rankPos(tgt, tgtD) - rankPos(cur, curD));
+  const { ars, usd } = estimateBase(cur, curD, tgt, tgtD);
+  const isElo = service === "eloboost", isTft = service === "tft", isDuo = service === "duoboost";
+  let mult = 1;                                                      // los recargos se componen (multiplican)
+  if (isDuo) mult *= 1.50;                                           // DuoBoost = +50%
+  if (isTft) mult *= 0.80;                                           // TFT = 20% más barato que eloboost base
+  if ((isDuo || isTft) && coachAddon) mult *= 1.50;                  // Coaching addon = +50%
+  if (isElo) {
+    if (rolOn && eloRoles && eloRoles.length) mult *= 1.30;          // Rol específico = +30%
+    if (champOn) mult *= 1.50;                                       // Campeón específico = +50%
+    if (express) mult *= 1.20;                                       // Express = +20%
+  }
+  const lpPct = lpSurchargePct(lp);
+  mult *= 1 + lpPct / 100;                                           // LP: +5% cada 2 LP por debajo de 20
+  const tier = volumeTier(divs);
+  const volPct = tier ? tier.pct : 0;
+  const fullArs = round100(ars * mult), fullUsd = round2(usd * mult);           // precio de lista (sin volumen)
+  const finalArs = round100(ars * mult * (1 - volPct / 100));
+  const finalUsd = round2(usd * mult * (1 - volPct / 100));
+  return {
+    divs, lpPct, volPct, tier,
+    fullArs, fullUsd,
+    volArs: fullArs - finalArs, volUsd: round2(fullUsd - finalUsd),
+    ars: finalArs, usd: finalUsd,
+  };
+}
+// Posición (0..32) → { rank, div }
+function posToRank(p) { return p >= 32 ? { rank: "Master", div: "IV" } : { rank: RANKS[Math.floor(p / 4)], div: DIVS[p % 4] }; }
 const fmtARS = (n) => "$" + Math.round(n || 0).toLocaleString("es-AR");
 const fmtUSD = (n) => "US$" + (Math.round((n || 0) * 100) / 100).toLocaleString("es-AR");
 // Pedido cobrado en USD (tiene monto USD real cargado)
@@ -1305,6 +1377,7 @@ function AdminValidate({ orders, profiles, accountRequests, reload, flash, notif
               {!["coaching", "single_match", "placements"].includes(o.service) && <VF k="Recorrido" v={`${o.cur_rank} ${o.cur_div || ""} → ${o.tgt_rank} ${o.tgt_div || ""}`} />}
               {["coaching", "single_match", "placements"].includes(o.service) && <VF k="Liga actual" v={`${o.cur_rank} ${o.cur_div || ""}`} />}
               {o.lp && <VF k="Ganancia LP" v={o.lp} />}
+              {o.vol_discount_pct > 0 && <VF k="Desc. por volumen" v={`${o.vol_discount_pct}% · −${isUsdOrder(o) ? fmtUSD(o.vol_discount_usd) : fmtARS(o.vol_discount_ars)}`} />}
               {o.games != null && <VF k="Partidas" v={o.games} />}
               {o.role_champ && cleanRoleDetail(o.role_champ) && <VF k="Rol / detalle" v={cleanRoleDetail(o.role_champ)} full />}
               {o.summoner && <VF k="Invocador" v={<span>{o.summoner}{opggUrl(o.summoner, o.server) && <> · <a href={opggUrl(o.summoner, o.server)} target="_blank" rel="noreferrer" style={{ color: "var(--cyan)" }}>op.gg</a></>}</span>} />}
@@ -1715,9 +1788,8 @@ function NewOrderModal({ profiles, reload, flash, notify, onClose }) {
     if (isCoach) return COACHING_PRICE[games];
     if (isSingleMatch) return protectDec && PROTECT_ELIGIBLE_RANKS.includes(cur) ? SINGLE_MATCH_PROTECT_ARS : singleMatchPrice(cur, games).ars;
     if (isPlacements) return PLACEMENTS_ARS[placementMode] || 0;
-    const base = estimateBase(cur, curD, tgt, tgtD).ars;
-    if (isTft) return Math.round(base * 0.8 / 100) * 100;       // TFT 20% más barato
-    return base;
+    // boosteos: misma fórmula que ve el cliente (+15%, recargo del servicio y descuento por volumen; LP base)
+    return boostQuote({ service, cur, curD, tgt, tgtD, lp: "20+" }).ars;
   }, [service, cur, curD, tgt, tgtD, games, isCoach, isSingleMatch, isPlacements, isTft, placementMode, protectDec]);
   const finalPrice = priceManual ? Number(priceManual) : priceAuto;
 
@@ -2546,7 +2618,8 @@ function OrderModal({ o, onClose, onDelete, hideProfit, onEdited, flash, profile
       <F k="Discord" v={o.client_discord || "—"} />
       {o.summoner && <F k="Invocador" v={<span>{o.summoner}{opggUrl(o.summoner, o.server) && <> · <a href={opggUrl(o.summoner, o.server)} target="_blank" rel="noreferrer" style={{ color: "var(--cyan)" }}>ver en op.gg</a></>}</span>} />}
       <F k="Recorrido" v={<RankPath o={o} />} />
-      <F k="Servidor / LP" v={`${o.server} · ${o.lp || "—"}`} />
+      <F k="Servidor / LP" v={`${o.server} · ${o.lp || "—"}${o.lp_surcharge_pct > 0 ? ` (+${o.lp_surcharge_pct}%)` : ""}`} />
+      {o.vol_discount_pct > 0 && <F k="Desc. por volumen" v={`${o.vol_discount_pct}% · −${isUsdOrder(o) ? fmtUSD(o.vol_discount_usd) : fmtARS(o.vol_discount_ars)}`} />}
       {!hideProfit && o.service === "eloboost" && (o.acct_user || o.acct_pass) && <div className="nop-card" style={{ padding: 12, background: "var(--bg2)", margin: "10px 0" }}>
         <div className="nop-panel-h" style={{ marginBottom: 10 }}>🔑 Credenciales de la cuenta</div>
         <Cred label="Usuario" value={o.acct_user} flash={say} />
@@ -3544,12 +3617,66 @@ function ClientOrderCard({ o, profile, reload, flash, notify }) {
     </div>
   </div>;
 }
+// Desglose del monto a pagar: precio de lista → descuento por volumen → código promo → total
+function PriceLines({ fmt, list, vol, volPct, promoCode, promoDisc, total, totalLabel, color, pending }) {
+  const hasVol = Number(vol) > 0, hasPromo = Number(promoDisc) > 0, hasDisc = hasVol || hasPromo;
+  const row = { display: "flex", justifyContent: "space-between", fontSize: 13, marginBottom: 4 };
+  return <>
+    {hasDisc && <>
+      <div style={{ ...row, color: "var(--mut)" }}><span>Precio de lista</span><span style={{ textDecoration: "line-through" }}>{fmt(list)}</span></div>
+      {hasVol && <div style={{ ...row, color: "var(--grn)" }}><span>Descuento por volumen ({volPct}%)</span><span>− {fmt(vol)}</span></div>}
+      {hasPromo && <div style={{ ...row, color: "var(--grn)" }}><span>Código {promoCode}</span><span>− {fmt(promoDisc)}</span></div>}
+      {hasVol && hasPromo && <div style={{ ...row, color: "var(--grn)", fontWeight: 600 }}><span>Ahorrás en total</span><span>{fmt(Number(vol) + Number(promoDisc))}</span></div>}
+    </>}
+    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginTop: hasDisc ? 4 : 0, paddingTop: hasDisc ? 6 : 0, borderTop: hasDisc ? "1px dashed var(--line)" : "none" }}>
+      <span style={{ fontSize: 13, fontWeight: 600 }}>{totalLabel}</span>
+      <b className="nop-display" style={{ color, fontSize: 22, fontWeight: 700 }}>{pending ? "calculando…" : fmt(total)}</b>
+    </div>
+  </>;
+}
+
+// Tarjeta que explica el descuento por volumen y empuja a contratar más divisiones
+function VolumeDiscountCard({ q, nextTier, nudgeTo, nudgeQuote, onNudge, fmtShow }) {
+  const tiers = [...VOLUME_TIERS].reverse();                         // 3 → 4 → 8 divisiones
+  const perDiv = (x) => fmtShow(round100(x.ars / Math.max(1, x.divs)), round2(x.usd / Math.max(1, x.divs)));
+  const on = q.volPct > 0;
+  return (
+    <div className="nop-card" style={{ padding: 14, marginTop: 10, marginBottom: 6, background: on ? "rgba(52,211,153,.08)" : "rgba(232,179,73,.07)", border: "1px solid " + (on ? "rgba(52,211,153,.35)" : "rgba(232,179,73,.3)") }}>
+      <div style={{ fontSize: 13, fontWeight: 700, color: on ? "var(--grn)" : "var(--gold)", marginBottom: 4 }}>🔥 Cuanto más subís, menos pagás por división</div>
+      <div className="nop-mini" style={{ lineHeight: 1.5, marginBottom: 10 }}>
+        Contratá tu boosteo de una y ahorrá: el descuento se aplica sobre <b>todo el pedido</b> y se suma a tu código promocional.
+      </div>
+      <div className="nop-chiprow" style={{ marginBottom: 10 }}>
+        {tiers.map((t) => {
+          const active = q.tier && q.tier.min === t.min;
+          return <span key={t.min} className={"nop-chip" + (active ? " on" : "")} style={{ cursor: "default" }}>{t.short} · <b>{t.pct}% OFF</b></span>;
+        })}
+      </div>
+      {on && <div style={{ fontSize: 13, marginBottom: nextTier ? 8 : 0 }}>
+        🎉 Estás ahorrando <b style={{ color: "var(--grn)" }}>{fmtShow(q.volArs, q.volUsd)}</b> ({q.volPct}% OFF por contratar {q.tier.label}).
+      </div>}
+      {nextTier && nudgeTo && nudgeQuote && (
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap", padding: "10px 12px", borderRadius: 8, background: "var(--bg2)", border: "1px dashed var(--line)" }}>
+          <div style={{ fontSize: 13, lineHeight: 1.5 }}>
+            Sumá <b>{nextTier.need} {nextTier.need > 1 ? "divisiones" : "división"} más</b> y llevás <b style={{ color: "var(--grn)" }}>{nextTier.pct}% OFF</b> en todo el pedido.
+            <div className="nop-mini">Cada división te sale {perDiv(q)} → <b style={{ color: "var(--grn)" }}>{perDiv(nudgeQuote)}</b></div>
+          </div>
+          <button type="button" className="nop-btn nop-btn-gold nop-btn-sm" onClick={onNudge}>
+            Subir a {nudgeTo.rank}{nudgeTo.rank !== "Master" ? " " + nudgeTo.div : ""} <ArrowRight size={13} />
+          </button>
+        </div>
+      )}
+      {!nextTier && <div className="nop-mini" style={{ color: "var(--grn)", fontWeight: 600 }}>🏆 Tenés el máximo descuento por volumen.</div>}
+    </div>
+  );
+}
+
 function ClientNew({ profile, reload, flash, notify, setTab }) {
   const [step, setStep] = useState(1);
   const [service, setService] = useState("duoboost");
   const [cur, setCur] = useState("Oro"), [curD, setCurD] = useState("IV");
   const [tgt, setTgt] = useState("Platino"), [tgtD, setTgtD] = useState("IV");
-  const [server, setServer] = useState("LAS"), [lp, setLp] = useState("+20"), [games, setGames] = useState(3);
+  const [server, setServer] = useState("LAS"), [lp, setLp] = useState("20+"), [games, setGames] = useState(3);
   const [roleChamp, setRoleChamp] = useState(""), [notes, setNotes] = useState("");
   const [days, setDays] = useState([]);
   const [times, setTimes] = useState([]);
@@ -3658,10 +3785,8 @@ function ClientNew({ profile, reload, flash, notify, setTab }) {
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cur, curD, service]);
-  const lpSurcharge = lp === "+15" ? 1.1 : 1;
-
   const priceBoth = useMemo(() => {
-    let base;
+    let base, quote = null;
     if (isCoaching) {
       // coaching: precio fijo en ARS; USD se sigue convirtiendo con el blue (spec del user)
       const ars = COACHING_PRICE[games];
@@ -3685,26 +3810,12 @@ function ClientNew({ profile, reload, flash, notify, setTab }) {
       }
       base = { ars, usd };
     } else {
-      // precio base (suma por división)
-      let { ars, usd } = estimateBase(cur, curD, tgt, tgtD);
-      // Cada recargo/descuento es un % REAL sobre el subtotal: se COMPONEN (multiplican),
-      // no se suman planos. Así "+50%" siempre agranda el precio un 50%, incluso apilados.
-      let mult = 1;
-      if (service === "duoboost") mult *= 1.50;                        // DuoBoost = +50%
-      if (isTft) mult *= 0.80;                                         // TFT = 20% más barato que eloboost base
-      if ((isDuo || isTft) && coachAddon) mult *= 1.50;               // Coaching addon = +50% sobre el subtotal
-      if (isElo) {
-        if (lp === "+15") mult *= 1.10;                                // LP +15 = +10%
-        if (rolOn && eloRoles.length) mult *= 1.30;                    // Rol específico = +30%
-        if (champOn) mult *= 1.50;                                     // Campeón específico = +50%
-        if (express) mult *= 1.20;                                     // Express = +20%
-      }
-      base = {
-        ars: Math.round((ars * mult) / 100) * 100,                     // redondeo a centena
-        usd: Math.round((usd * mult) * 100) / 100,                     // 2 decimales
-      };
+      // boosteo por divisiones: +15% ya incluido en la tabla, recargos, LP y descuento por volumen
+      quote = boostQuote({ service, cur, curD, tgt, tgtD, lp, coachAddon, eloRoles, rolOn, champOn, express });
+      base = { ars: quote.ars, usd: quote.usd };
     }
-    // aplicar descuento del promo (si hay uno validado)
+    // aplicar descuento del promo (si hay uno validado) — se acumula con el de volumen
+    // (se calcula sobre el precio que ya tiene el descuento por volumen)
     let discArs = 0, discUsd = 0;
     if (promo) {
       if (promo.discount_type === "percent" && promo.discount_percent) {
@@ -3719,6 +3830,11 @@ function ClientNew({ profile, reload, flash, notify, setTab }) {
       }
     }
     return {
+      quote,
+      arsList: quote ? quote.fullArs : base.ars,                     // precio de lista (sin ningún descuento)
+      usdList: quote ? quote.fullUsd : base.usd,
+      arsVol: quote ? quote.volArs : 0,
+      usdVol: quote ? quote.volUsd : 0,
       arsBase: base.ars,
       usdBase: base.usd,
       arsDisc: discArs,
@@ -3729,6 +3845,17 @@ function ClientNew({ profile, reload, flash, notify, setTab }) {
   }, [service, cur, curD, tgt, tgtD, games, isCoaching, isElo, isSingleMatch, isPlacements, isTft, isDuo, coachAddon, placementMode, placementChamp, protectDec, rolOn, eloRoles, champOn, express, lp, blue, promo]);
   const price = priceBoth.ars;
   const usdAmount = priceBoth.usd;
+  // Descuento por volumen: escalón actual y "sumá N divisiones más" para llegar al siguiente
+  const isBoost = !isCoaching && !isSingleMatch && !isPlacements;
+  const q = isBoost && !stepInvalid ? priceBoth.quote : null;
+  const showArs = server === "LAS";
+  const fmtShow = (ars, usd) => showArs ? fmtARS(ars) : fmtUSD(usd);
+  const nextTier = q ? nextVolumeTier(q.divs) : null;
+  const maxTgtPos = isElo ? Math.min(32, (curRankIdx + 2) * 4) : 32;  // Eloboost: hasta la IV de la 2da liga
+  const nudgePos = nextTier ? rankPos(tgt, tgtD) + nextTier.need : null;
+  const nudgeTo = nudgePos != null && nudgePos <= maxTgtPos ? posToRank(nudgePos) : null;
+  const nudgeQuote = nudgeTo ? boostQuote({ service, cur, curD, tgt: nudgeTo.rank, tgtD: nudgeTo.div, lp, coachAddon, eloRoles, rolOn, champOn, express }) : null;
+  const applyNudge = () => { if (nudgeTo) { setTgt(nudgeTo.rank); setTgtD(nudgeTo.div); } };
   const SvcIc = ({ k }) => { const Ic = SERVICES[k].icon; return <Ic size={19} />; };
   const copy = (t) => { try { navigator.clipboard.writeText(t); flash("Copiado: " + t); } catch (e) { flash("Copiá manualmente: " + t); } };
 
@@ -3736,7 +3863,7 @@ function ClientNew({ profile, reload, flash, notify, setTab }) {
   useEffect(() => {
     try { const d = JSON.parse(localStorage.getItem(DRAFT_KEY) || "null");
       if (d) { setService(d.service ?? "duoboost"); setCur(d.cur ?? "Oro"); setCurD(d.curD ?? "IV"); setTgt(d.tgt ?? "Platino"); setTgtD(d.tgtD ?? "IV");
-        setServer(d.server ?? "LAS"); setLp(d.lp ?? "+20"); setGames(d.games ?? 3); setRoleChamp(d.roleChamp ?? ""); setNotes(d.notes ?? "");
+        setServer(d.server ?? "LAS"); setLp(normalizeLp(d.lp ?? "20+")); setGames(d.games ?? 3); setRoleChamp(d.roleChamp ?? ""); setNotes(d.notes ?? "");
         setDays(d.days ?? []); setTimes(d.times ?? []); setEloRoles(d.eloRoles ?? []); setRolOn(d.rolOn ?? false);
         setChampOn(d.champOn ?? false); setChampName(d.champName ?? ""); setExpress(d.express ?? false); setStep(d.step ?? 1); }
     } catch (e) {}
@@ -3798,8 +3925,18 @@ function ClientNew({ profile, reload, flash, notify, setTab }) {
         promo_code_text: promo?.code || null,
         discount_ars: promo ? priceBoth.arsDisc || null : null,
         discount_usd: promo ? priceBoth.usdDisc || null : null,
+        // descuento por volumen y recargo por LP (columnas de supabase_update_v14.sql)
+        lp_surcharge_pct: priceBoth.quote ? priceBoth.quote.lpPct : null,
+        vol_discount_pct: priceBoth.quote && priceBoth.quote.volPct ? priceBoth.quote.volPct : null,
+        vol_discount_ars: priceBoth.quote && priceBoth.quote.volPct ? priceBoth.arsVol : null,
+        vol_discount_usd: priceBoth.quote && priceBoth.quote.volPct ? priceBoth.usdVol : null,
       };
-      const { data: created, error } = await supabase.from("orders").insert(row).select("id").single();
+      let { data: created, error } = await supabase.from("orders").insert(row).select("id").single();
+      // Si todavía no se corrió el SQL v14, reintentar sin esas columnas para no bloquear la venta
+      if (error && /lp_surcharge_pct|vol_discount/.test(error.message || "")) {
+        const { lp_surcharge_pct, vol_discount_pct, vol_discount_ars, vol_discount_usd, ...rest } = row;
+        ({ data: created, error } = await supabase.from("orders").insert(rest).select("id").single());
+      }
       if (error) throw error;
       // incrementar contador del promo — fire and forget, envuelto en función async para que NADA pueda romperlo
       if (promo?.id) {
@@ -3908,17 +4045,18 @@ function ClientNew({ profile, reload, flash, notify, setTab }) {
               : isElo ? "✅ Recorrido válido."
                 : "✅ Recorrido válido."}
         </div>}
+        {q && <VolumeDiscountCard q={q} nextTier={nextTier} nudgeTo={nudgeTo} nudgeQuote={nudgeQuote} onNudge={applyNudge} fmtShow={fmtShow} />}
 
         <label style={{ fontSize: 12, fontWeight: 600, color: "var(--mut)", display: "block", margin: "10px 0 12px" }}>3 · Detalles</label>
         <div className="nop-row2">
           <div className="nop-field"><label>Servidor <span className="req">*</span></label><select className="nop-select" value={server} onChange={(e) => setServer(e.target.value)}><option>LAS</option><option>LAN</option><option>BR</option></select></div>
-          {!isCoaching && !isElo && !isSingleMatch && !isPlacements && <div className="nop-field"><label>Ganancia LP aprox</label><select className="nop-select" value={lp} onChange={(e) => setLp(e.target.value)}><option>+15</option><option>+20</option><option>+25</option></select></div>}
+          {!isCoaching && !isElo && !isSingleMatch && !isPlacements && <div className="nop-field"><label>Ganancia LP aprox <span title="Con 20 LP o más por partida pagás el precio base. Cada 2 LP menos suma un 5%, porque hacen falta más partidas para subir." style={{ cursor: "help", color: "var(--mut2)" }}>ⓘ</span></label><select className="nop-select" value={normalizeLp(lp)} onChange={(e) => setLp(e.target.value)}>{LP_OPTIONS.map((o) => { const pct = lpSurchargePct(o.v); return <option key={o.v} value={o.v}>{o.label}{pct ? ` (+${pct}%)` : " (precio base)"}</option>; })}</select><p className="nop-mini" style={{ marginTop: 6 }}>¿Ganás menos de 10 LP por partida? <a href={SUPPORT_WA} target="_blank" rel="noreferrer" style={{ color: "var(--cyan)" }}>Escribinos</a> y lo cotizamos.</p></div>}
         </div>
 
         {isElo ? <>
           <div className="nop-row2">
-            <div className="nop-field"><label>Ganancia LP aprox <span title="Con +15 LP el recargo es del 10%. +20 y +25 mantienen el precio." style={{ cursor: "help", color: "var(--mut2)" }}>ⓘ</span></label>
-              <select className="nop-select" value={lp} onChange={(e) => setLp(e.target.value)}><option>+15</option><option>+20</option><option>+25</option></select></div>
+            <div className="nop-field"><label>Ganancia LP aprox <span title="Con 20 LP o más por partida pagás el precio base. Cada 2 LP menos suma un 5%, porque hacen falta más partidas para subir." style={{ cursor: "help", color: "var(--mut2)" }}>ⓘ</span></label>
+              <select className="nop-select" value={normalizeLp(lp)} onChange={(e) => setLp(e.target.value)}>{LP_OPTIONS.map((o) => { const pct = lpSurchargePct(o.v); return <option key={o.v} value={o.v}>{o.label}{pct ? ` (+${pct}%)` : " (precio base)"}</option>; })}</select><p className="nop-mini" style={{ marginTop: 6 }}>¿Ganás menos de 10 LP por partida? <a href={SUPPORT_WA} target="_blank" rel="noreferrer" style={{ color: "var(--cyan)" }}>Escribinos</a> y lo cotizamos.</p></div>
             <div />
           </div>
           <div className="nop-field">
@@ -3977,12 +4115,18 @@ function ClientNew({ profile, reload, flash, notify, setTab }) {
                   <span style={{ color: "var(--violet)" }}>{usdAmount ? fmtUSD(usdAmount) : "—"}</span>
                 )}
               </div>
-              {((isDuo && coachAddon) || isTft || (isElo && ((lpSurcharge > 1) || (rolOn && eloRoles.length > 0) || champOn || express))) && (
+              {q && q.volPct > 0 && (
+                <div className="nop-mini" style={{ marginTop: 4 }}>
+                  <span style={{ textDecoration: "line-through" }}>{showArs ? <>{fmtARS(q.fullArs)} · {fmtUSD(q.fullUsd)}</> : fmtUSD(q.fullUsd)}</span>
+                  <b style={{ color: "var(--grn)", marginLeft: 8 }}>−{q.volPct}% por volumen</b>
+                </div>
+              )}
+              {((isDuo && coachAddon) || isTft || (q && q.lpPct > 0) || (isElo && ((rolOn && eloRoles.length > 0) || champOn || express))) && (
                 <div className="nop-mini" style={{ marginTop: 6 }}>
                   {[
                     isTft && "TFT −20%",
                     (isDuo || isTft) && coachAddon && "coaching +50%",
-                    isElo && lpSurcharge > 1 && "+10% LP",
+                    q && q.lpPct > 0 && `+${q.lpPct}% LP`,
                     isElo && rolOn && eloRoles.length > 0 && "+30% rol",
                     isElo && champOn && "+50% campeón",
                     isElo && express && "+20% express",
@@ -4047,47 +4191,17 @@ function ClientNew({ profile, reload, flash, notify, setTab }) {
               <div><div className="nop-mini">Nombre / referencia</div><b style={{ fontSize: 15 }}>{PAY_NAME}</b></div>
             </div>
             <div style={{ marginTop: 14, paddingTop: 12, borderTop: "1px solid var(--line)" }}>
-              {promo && priceBoth.arsDisc > 0 ? (
-                <>
-                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13, color: "var(--mut)", marginBottom: 4 }}>
-                    <span>Precio original</span>
-                    <span style={{ textDecoration: "line-through" }}>{fmtARS(priceBoth.arsBase)}</span>
-                  </div>
-                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13, color: "var(--grn)", marginBottom: 8 }}>
-                    <span>Descuento ({promo.code})</span>
-                    <span>− {fmtARS(priceBoth.arsDisc)}</span>
-                  </div>
-                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", paddingTop: 6, borderTop: "1px dashed var(--line)" }}>
-                    <span style={{ fontSize: 13, fontWeight: 600 }}>Monto a transferir</span>
-                    <b className="nop-display" style={{ color: "var(--gold)", fontSize: 22, fontWeight: 700 }}>{fmtARS(price)}</b>
-                  </div>
-                </>
-              ) : (
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
-                  <span style={{ fontSize: 13, fontWeight: 600 }}>Monto a transferir</span>
-                  <b className="nop-display" style={{ color: "var(--gold)", fontSize: 22, fontWeight: 700 }}>{fmtARS(price)}</b>
-                </div>
-              )}
+              <PriceLines fmt={fmtARS} list={priceBoth.arsList} vol={priceBoth.arsVol} volPct={priceBoth.quote?.volPct}
+                promoCode={promo?.code} promoDisc={priceBoth.arsDisc} total={price} totalLabel="Monto a transferir" color="var(--gold)" />
             </div>
           </div>
         ) : (
           <div className="nop-card" style={{ padding: 18, background: "var(--bg2)", marginBottom: 18 }}>
             <div className="nop-panel-h" style={{ marginBottom: 12 }}><Wallet size={15} style={{ color: "var(--violet)" }} />Pagá con PayPal</div>
-            {promo && priceBoth.usdDisc > 0 && usdAmount != null && (
-              <>
-                <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13, color: "var(--mut)", marginBottom: 4 }}>
-                  <span>Precio original</span>
-                  <span style={{ textDecoration: "line-through" }}>{fmtUSD(priceBoth.usdBase)}</span>
-                </div>
-                <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13, color: "var(--grn)", marginBottom: 8 }}>
-                  <span>Descuento ({promo.code})</span>
-                  <span>− {fmtUSD(priceBoth.usdDisc)}</span>
-                </div>
-              </>
-            )}
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", paddingTop: (promo && priceBoth.usdDisc > 0) ? 6 : 0, borderTop: (promo && priceBoth.usdDisc > 0) ? "1px dashed var(--line)" : "none", marginBottom: 10 }}>
-              <span style={{ fontSize: 13, fontWeight: 600 }}>Monto a pagar</span>
-              <b className="nop-display" style={{ color: "var(--violet)", fontSize: 22, fontWeight: 700 }}>{usdAmount ? fmtUSD(usdAmount) : "calculando…"}</b>
+            <div style={{ marginBottom: 10 }}>
+              <PriceLines fmt={fmtUSD} list={priceBoth.usdList} vol={priceBoth.usdVol} volPct={priceBoth.quote?.volPct}
+                promoCode={promo?.code} promoDisc={priceBoth.usdDisc} total={usdAmount} totalLabel="Monto a pagar" color="var(--violet)"
+                pending={usdAmount == null} />
             </div>
             <p className="nop-mini" style={{ marginBottom: 14 }}>Abrí el link, hacé el pago y descargá el comprobante para subirlo abajo.</p>
             <a className="nop-btn nop-btn-violet" href={PAYPAL_URL} target="_blank" rel="noreferrer"><ArrowRight size={15} />Ir a PayPal</a>
