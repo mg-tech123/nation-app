@@ -5,6 +5,7 @@ import {
   Search, X, ArrowRight, Crown, Zap, Hash, UserCheck, ShieldCheck, Trash2, Send,
   LifeBuoy, Copy, Eye, EyeOff, Upload, FileText, Gamepad2, Plus as PlusIc, Power, Headset, Phone, CalendarDays,
   Settings, RefreshCw, Banknote, Tag, ScrollText, UserPlus,
+  RotateCcw,
 } from "lucide-react";
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell } from "recharts";
 import { supabase, makeTempClient } from "./supabaseClient";
@@ -1500,6 +1501,9 @@ function AdminDash({ orders, profiles, reload, flash, notify, deleteOrder }) {
   const [blue, setBlue] = useState(null);
   const [tc, setTc] = useState(null);
   useEffect(() => { fetchUsdRate().then(setBlue); fetchUsdRate().then(setTc); }, []);
+  // fecha de reinicio contable: lo completado antes no figura en Gestión contable
+  const [ledgerStart, setLedgerStart] = useState(null);
+  useEffect(() => { supabase.from("fin_config").select("ledger_start").eq("id", 1).maybeSingle().then(({ data }) => setLedgerStart(data?.ledger_start || null)); }, []);
 
   const monthKey = (d) => { if (!d) return null; const x = new Date(d); return x.getFullYear() + "-" + String(x.getMonth() + 1).padStart(2, "0"); };
   const monthLabel = (k) => { const [y, m] = k.split("-"); return new Date(y, m - 1, 1).toLocaleDateString("es-AR", { month: "long", year: "numeric" }); };
@@ -1520,6 +1524,9 @@ function AdminDash({ orders, profiles, reload, flash, notify, deleteOrder }) {
   // Facturación = suma de ganancias netas (precio - pago booster). Si no tiene booster asignado aún, la ganancia = precio.
   const factArs = billed.filter((o) => !isUsdOrder(o)).reduce((a, o) => a + orderProfitVal(o), 0);
   const factUsd = billed.filter((o) => isUsdOrder(o)).reduce((a, o) => a + orderProfitVal(o), 0);
+  const preReset = ledgerStart ? billed.filter((o) => o.status === "completed" && o.completed_at && new Date(o.completed_at) < new Date(ledgerStart)) : [];
+  const preArs = preReset.filter((o) => !isUsdOrder(o)).reduce((a, o) => a + orderProfitVal(o), 0);
+  const preUsd = preReset.filter((o) => isUsdOrder(o)).reduce((a, o) => a + orderProfitVal(o), 0);
   const ratings = completed.filter((o) => o.survey_rating).map((o) => o.survey_rating);
   const avg = ratings.length ? ratings.reduce((a, b) => a + b, 0) / ratings.length : 0;
   const byService = Object.keys(SERVICES).map((k) => ({ name: SERVICES[k].label, value: scopedAll.filter((o) => o.service === k).length, color: SERVICES[k].color }));
@@ -1572,7 +1579,9 @@ function AdminDash({ orders, profiles, reload, flash, notify, deleteOrder }) {
       </select>
     </div>
     <div className="nop-grid-kpi" style={{ marginBottom: 14 }}>
-      {kpi("Ganancia neta", <span>{fmtARS(factArs)}{factUsd ? <div style={{ fontSize: 15, color: "var(--grn)" }}>{fmtUSD(factUsd)}</div> : null}</span>, Wallet, "var(--gold)", periodo + " · pesos y USD por separado")}
+      {kpi("Ganancia neta", <span>{fmtARS(factArs)}{factUsd ? <div style={{ fontSize: 15, color: "var(--grn)" }}>{fmtUSD(factUsd)}</div> : null}</span>, Wallet, "var(--gold)", preReset.length
+        ? <span>{periodo} · incluye <b style={{ color: "var(--amber)" }}>{[preArs ? fmtARS(preArs) : null, preUsd ? fmtUSD(preUsd) : null].filter(Boolean).join(" + ") || fmtARS(0)}</b> de {preReset.length} servicio{preReset.length > 1 ? "s" : ""} previo{preReset.length > 1 ? "s" : ""} al reinicio contable (no figuran en Gestión contable)</span>
+        : periodo + " · pesos y USD por separado")}
       {kpi("Servicios facturados", billed.filter((o) => !o.is_refund).length, TrendingUp, "var(--grn)", `${billed.filter((o) => !o.is_refund && o.service !== "cuenta").length} servicios · ${billed.filter((o) => o.service === "cuenta").length} cuentas`)}
       {kpi("Servicios cerrados", completed.filter((o) => !o.is_refund && o.service !== "cuenta").length, Trophy, "var(--cyan)", periodo)}
       {kpi("Servicios activos", liveActive.length, Zap, capacity.color, boosters.length > 0 ? capacity.label : "Cargá boosters para ver capacidad")}
@@ -2095,7 +2104,7 @@ function ReportsModal({ orders, flash, onClose }) {
         o.server, o.role_champ, o.booster_name,
         fmtDate(o.accepted_at), fmtDate(o.completed_at), svcDuration(o),
         o.status === "completed" ? "Finalizado" : "En curso",
-        o.booster_paid ? "Pagado" : "Pendiente", (o.currency || "ars").toUpperCase(),
+        o.booster_paid ? "Pagado" : o.booster_pay_void ? "Eliminado" : "Pendiente", (o.currency || "ars").toUpperCase(),
         orig, disc, Math.round(o.price || 0), o.currency === "usd" ? (o.usd_amount || "") : "", Math.round(o.booster_pay || 0), pct, Math.round(o.profit || 0),
       ].map(esc).join(";"));
     });
@@ -2652,7 +2661,7 @@ function OrderModal({ o, onClose, onDelete, hideProfit, onEdited, flash, profile
       <F k="Medio de pago" v={o.payment} />
       {(o.discount_ars > 0 || o.discount_usd > 0 || o.promo_code_text) && <F k="Descuento aplicado" v={<span style={{ color: "var(--grn)" }}>{o.promo_code_text ? o.promo_code_text + " · " : ""}−{o.currency === "usd" && o.discount_usd ? fmtUSD(o.discount_usd) : fmtARS(o.discount_ars || 0)}</span>} />}
       {o.status === "completed" && <F k="Duración del servicio" v={svcDuration(o)} />}
-      {o.status === "completed" && <F k="Pago al booster" v={<span style={{ color: o.booster_paid ? "var(--grn)" : "var(--amber)", fontWeight: 700 }}>{o.booster_paid ? "Pago realizado ✓" : "Pago pendiente"}</span>} />}
+      {o.status === "completed" && <F k="Pago al booster" v={<span style={{ color: o.booster_paid ? "var(--grn)" : "var(--amber)", fontWeight: 700 }}>{o.booster_paid ? "Pago realizado ✓" : o.booster_pay_void ? "Pago eliminado (no se paga)" : "Pago pendiente"}</span>} />}
       {o.receipt_path && <button className="nop-btn nop-btn-ghost" style={{ width: "100%", margin: "8px 0 0" }} onClick={() => openReceipt(o.receipt_path)}><Eye size={15} />Ver comprobante del cliente</button>}
       {!hideProfit && o.booster_id && <OrderChat order={o} readOnly />}
       <div style={{ display: "grid", gridTemplateColumns: hideProfit ? "1fr" : "1fr 1fr 1fr", gap: 10, margin: "14px 0", textAlign: "center" }}>
@@ -2814,8 +2823,24 @@ function AdminFinance({ orders, profiles, flash, reload, isSuper }) {
   const boosterPayArsEq = (o) => isUsdOrder(o) ? Math.round(Number(o.booster_pay || 0) * tc) : Number(o.booster_pay || 0);
   const payDisplay = (o) => boosterPayableText(o, (profiles || []).find((p) => p.id === o.booster_id), tc);
   const isPrev = (o) => ledgerStart && o.completed_at && new Date(o.completed_at) < new Date(ledgerStart);
-  const payPending = orders.filter((o) => o.status === "completed" && o.booster_id && !o.booster_paid && o.client_name !== "Histórico")
+  const payPending = orders.filter((o) => o.status === "completed" && o.booster_id && !o.booster_paid && !o.booster_pay_void && o.client_name !== "Histórico")
     .sort((a, b) => new Date(a.completed_at || 0) - new Date(b.completed_at || 0));
+  // pagos eliminados (anulados): no se le pagan al booster, pero se pueden restaurar
+  const payVoided = orders.filter((o) => o.status === "completed" && o.booster_id && !o.booster_paid && o.booster_pay_void && o.client_name !== "Histórico");
+  const [showVoided, setShowVoided] = useState(false);
+  const voidPay = async (o) => {
+    if (!window.confirm(`¿Eliminar el pago a ${o.booster_name || "el booster"} por el pedido #${o.id} (${payDisplay(o)})?\n\nEl pedido no se borra: solo deja de figurar como deuda y ese monto queda en el pozo. Lo podés restaurar desde "Pagos eliminados".`)) return;
+    const { error } = await supabase.from("orders").update({ booster_pay_void: true }).eq("id", o.id);
+    if (error) { flash(/booster_pay_void/.test(error.message || "") ? "Falta correr supabase_update_v15.sql en Supabase." : "No se pudo eliminar el pago."); return; }
+    flash(`Pago del #${o.id} eliminado de pendientes`);
+    if (reload) await reload();
+  };
+  const restorePay = async (o) => {
+    const { error } = await supabase.from("orders").update({ booster_pay_void: false }).eq("id", o.id);
+    if (error) { flash("No se pudo restaurar el pago."); return; }
+    flash(`Pago del #${o.id} vuelve a pendientes`);
+    if (reload) await reload();
+  };
   const deudaTotal = payPending.reduce((a, o) => a + boosterPayArsEq(o), 0);
   const deudaPrev = payPending.filter(isPrev).reduce((a, o) => a + boosterPayArsEq(o), 0);
   const payGroups = Object.values(payPending.reduce((acc, o) => {
@@ -2905,6 +2930,7 @@ function AdminFinance({ orders, profiles, flash, reload, isSuper }) {
   };
 
   const mobile = useIsMobile();
+  const payGrid = { display: "grid", gridTemplateColumns: "minmax(150px,1.1fr) minmax(120px,1.2fr) minmax(100px,.9fr) minmax(90px,.7fr) minmax(250px,auto)", gap: 14, alignItems: "center" };
   const KPI = ({ lbl, val, c, sub }) => <div className="nop-card nop-kpi"><div className="gl" style={{ background: c }} /><div className="lbl" style={{ color: "var(--mut)" }}>{lbl}</div><div className="val" style={{ color: c, whiteSpace: "normal", overflowWrap: "anywhere", fontSize: mobile ? 21 : undefined, lineHeight: 1.15 }}>{val}</div>{sub && <div className="delta">{sub}</div>}</div>;
   const signed = (n, c) => { const v = Number(n || 0); if (!v) return <span className="nop-mini">—</span>; return <b style={{ color: c || (v > 0 ? "var(--grn)" : "var(--red)") }}>{v > 0 ? "+" : "−"}{fmtARS(Math.abs(v))}</b>; };
 
@@ -3039,24 +3065,54 @@ function AdminFinance({ orders, profiles, flash, reload, isSuper }) {
                 <label className="nop-btn nop-btn-ghost nop-btn-sm" style={{ cursor: "pointer" }}><Upload size={13} />Adjuntar comprobante<input type="file" accept="image/*,application/pdf" style={{ display: "none" }} onChange={(e) => { openGroupWithReceipt(g, e.target.files?.[0]); e.target.value = ""; }} /></label>
               </div>
             </div>
-            {open && <div className="nop-tablewrap" style={{ borderTop: "1px solid var(--line)" }}><table className="nop-t">
-              <thead><tr><th>#</th><th>Servicio</th><th>Cliente</th><th>Finalizado</th><th>Pago booster</th><th>Acción</th></tr></thead>
-              <tbody>{g.items.map((o) => <tr key={o.id}>
-                <td>#{o.id}</td>
-                <td><SvcTag s={o.service} /></td>
-                <td style={{ fontSize: 13 }}>{o.client_name || "—"}</td>
-                <td className="nop-mini">{o.completed_at ? new Date(o.completed_at).toLocaleDateString("es-AR") : "—"}{isPrev(o) && <div style={{ color: "var(--amber)" }}>previo al reinicio</div>}</td>
-                <td style={{ color: "var(--cyan)" }}>{payDisplay(o)}</td>
-                <td><div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-                  <button className="nop-btn nop-btn-gold nop-btn-sm" onClick={() => setPayFor(o)}><Check size={13} />Marcar pagado</button>
+            {open && <div style={{ borderTop: "1px solid var(--line)", padding: mobile ? "4px 14px 10px" : "0 16px 6px" }}>
+              {!mobile && <div style={{ ...payGrid, padding: "11px 0 9px", borderBottom: "1px solid var(--line)", fontSize: 10.5, letterSpacing: ".09em", textTransform: "uppercase", color: "var(--mut2)", fontWeight: 600 }}>
+                <span>Pedido</span><span>Cliente</span><span>Finalizado</span><span style={{ textAlign: "right" }}>Pago booster</span><span style={{ textAlign: "right" }}>Acciones</span>
+              </div>}
+              {g.items.map((o, idx) => {
+                const last = idx === g.items.length - 1;
+                const fecha = <>{o.completed_at ? new Date(o.completed_at).toLocaleDateString("es-AR") : "—"}{isPrev(o) && <span style={{ color: "var(--amber)", display: "block", fontSize: 11.5 }}>previo al reinicio</span>}</>;
+                const actions = <div style={{ display: "flex", gap: 6, alignItems: "center", justifyContent: mobile ? "flex-start" : "flex-end", flexWrap: "wrap" }}>
+                  <button className="nop-btn nop-btn-gold nop-btn-sm" onClick={() => setPayFor(o)}><Check size={13} />Pagar</button>
                   {o.booster_receipt_path
                     ? <button className="nop-btn nop-btn-ghost nop-btn-sm" onClick={() => openReceipt(o.booster_receipt_path)}><Eye size={13} />Ver</button>
-                    : <label className="nop-btn nop-btn-ghost nop-btn-sm" style={{ cursor: "pointer" }}><Upload size={13} />Adjuntar<input type="file" accept="image/*,application/pdf" style={{ display: "none" }} onChange={(e) => uploadBoosterReceipt(o, e.target.files?.[0])} /></label>}
-                </div></td>
-              </tr>)}</tbody>
-            </table></div>}
+                    : <label className="nop-btn nop-btn-ghost nop-btn-sm" style={{ cursor: "pointer" }} title="Adjuntar comprobante"><Upload size={13} />Adjuntar<input type="file" accept="image/*,application/pdf" style={{ display: "none" }} onChange={(e) => { uploadBoosterReceipt(o, e.target.files?.[0]); e.target.value = ""; }} /></label>}
+                  <button className="nop-iconbtn" title="Eliminar pago" onClick={() => voidPay(o)} style={{ color: "var(--red)" }}><Trash2 size={14} /></button>
+                </div>;
+                return mobile
+                  ? <div key={o.id} style={{ padding: "12px 0", borderBottom: last ? "none" : "1px solid var(--line)" }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", marginBottom: 4 }}>
+                        <b style={{ color: "var(--mut)" }}>#{o.id}</b><SvcTag s={o.service} />
+                        <b style={{ marginLeft: "auto", color: "var(--cyan)" }}>{payDisplay(o)}</b>
+                      </div>
+                      <div className="nop-mini" style={{ marginBottom: 8 }}>{o.client_name || "—"} · {fecha}</div>
+                      {actions}
+                    </div>
+                  : <div key={o.id} style={{ ...payGrid, padding: "12px 0", borderBottom: last ? "none" : "1px solid var(--line)" }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}><b style={{ color: "var(--mut)" }}>#{o.id}</b><SvcTag s={o.service} /></div>
+                      <div style={{ fontSize: 13, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{o.client_name || "—"}</div>
+                      <div className="nop-mini">{fecha}</div>
+                      <div style={{ textAlign: "right", color: "var(--cyan)", fontWeight: 700 }}>{payDisplay(o)}</div>
+                      {actions}
+                    </div>;
+              })}
+            </div>}
           </div>;
         })}</div>}
+      {payVoided.length > 0 && <div style={{ marginTop: 12 }}>
+        <button className="nop-linkbtn" onClick={() => setShowVoided((v) => !v)} style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--mut)" }}>
+          <ChevronRight size={14} style={{ transform: showVoided ? "rotate(90deg)" : "none", transition: ".2s" }} />Pagos eliminados ({payVoided.length})
+        </button>
+        {showVoided && <div className="nop-card" style={{ background: "var(--bg2)", padding: "4px 16px", marginTop: 8 }}>
+          {payVoided.map((o, idx) => <div key={o.id} style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap", padding: "10px 0", borderBottom: idx === payVoided.length - 1 ? "none" : "1px solid var(--line)" }}>
+            <b style={{ color: "var(--mut)" }}>#{o.id}</b><SvcTag s={o.service} />
+            <span style={{ fontSize: 13 }}>{o.booster_name || "—"}</span>
+            <span className="nop-mini">· {o.client_name || "—"}</span>
+            <span style={{ marginLeft: "auto", textDecoration: "line-through", color: "var(--mut2)" }}>{payDisplay(o)}</span>
+            <button className="nop-btn nop-btn-ghost nop-btn-sm" onClick={() => restorePay(o)}><RotateCcw size={13} />Restaurar</button>
+          </div>)}
+        </div>}
+      </div>}
     </div>
     {payGroup && <PayGroupModal g={payGroup} tc={tc} onClose={() => setPayGroup(null)} onConfirm={confirmPayGroup} />}
     {payFor && <PayBoosterModal o={payFor} prof={(profiles || []).find((p) => p.id === payFor.booster_id)} tc={tc} onClose={() => setPayFor(null)} onConfirm={confirmPay} onUnpay={unpay} />}
