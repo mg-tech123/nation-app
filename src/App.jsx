@@ -243,8 +243,11 @@ const orderAmount = (o) => isUsdOrder(o) ? Number(o.usd_amount || 0) : Number(o.
 const fmtCharged = (o) => fmtMoney(orderAmount(o), o);
 // Pago al booster (lo que se le debe) en la MONEDA NATIVA del pedido, sobre el importe PRE-descuento.
 // USD → % del monto en USD; ARS → % del precio en pesos. El descuento del promo sale de la ganancia.
+// Corte del booster: 0 es un valor válido (0%); solo si no hay dato se usa 50%.
+const CUT_OPTIONS = [0, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7];
+function cutOf(cut) { const n = Number(cut); return cut === null || cut === undefined || cut === "" || Number.isNaN(n) ? 0.5 : n; }
 function orderBoosterPay(o, cut) {
-  const c = Number(cut || 0.5);
+  const c = cutOf(cut);
   if (isUsdOrder(o)) return Math.round(((Number(o.usd_amount || 0) + Number(o.discount_usd || 0)) * c) * 100) / 100;
   return Math.round((Number(o.price || 0) + Number(o.discount_ars || 0)) * c);
 }
@@ -1275,7 +1278,7 @@ function AdminValidate({ orders, profiles, accountRequests, reload, flash, notif
   };
   const waMessage = (o) => {
     const link = window.location.origin;
-    const cuts = profiles.filter((p) => p.role === "booster" && p.status === "active").map((p) => Number(p.cut));
+    const cuts = profiles.filter((p) => p.role === "booster" && p.status === "active").map((p) => cutOf(p.cut)).filter((c) => c > 0);
     const baseCut = cuts.length ? Math.min(...cuts) : 0.5;
     // Pago al booster: en USD → 50% del monto en dólares convertido al TC manual; en pesos → 50% del precio.
     const pay = isUsdOrder(o)
@@ -1410,7 +1413,7 @@ function BoosterApprove({ p, onAccept, onReject }) {
     <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
       <label className="nop-mini">Corte</label>
       <select className="nop-select" style={{ width: 84, padding: "8px 10px" }} value={cut} onChange={(e) => setCut(parseFloat(e.target.value))}>
-        {[0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7].map((c) => <option key={c} value={c}>{Math.round(c * 100)}%</option>)}
+        {CUT_OPTIONS.map((c) => <option key={c} value={c}>{Math.round(c * 100)}%</option>)}
       </select>
       <button className="nop-btn nop-btn-cyan nop-btn-sm" onClick={() => onAccept(p, cut)}><Check size={14} />Aceptar</button>
       <button className="nop-btn nop-btn-ghost nop-btn-sm" onClick={() => onReject(p)}><X size={14} />Rechazar</button>
@@ -1667,7 +1670,7 @@ function AdminDash({ orders, profiles, reload, flash, notify, deleteOrder }) {
                   <button key={b.id} className="nop-card" style={{ padding: 12, display: "flex", justifyContent: "space-between", alignItems: "center", cursor: "pointer", background: "var(--bg2)", border: "1px solid var(--line)", textAlign: "left" }} onClick={() => assignBooster(assignFor, b)}>
                     <div>
                       <b style={{ fontSize: 14 }}>{b.full_name}</b>
-                      <div className="nop-mini">Corte {Math.round((b.cut || 0.5) * 100)}% · {currentLoad} activos</div>
+                      <div className="nop-mini">Corte {Math.round(cutOf(b.cut) * 100)}% · {currentLoad} activos</div>
                     </div>
                     <div style={{ textAlign: "right" }}>
                       <div className="nop-mini">Cobra</div>
@@ -1846,7 +1849,7 @@ function NewOrderModal({ profiles, reload, flash, notify, onClose }) {
       fxRate = blue || null;
     }
     // Pago al booster: en pedidos USD sale del monto en USD; en pesos, del precio en pesos.
-    const cutN = boosterProfile ? Number(boosterProfile.cut || 0.5) : 0;
+    const cutN = boosterProfile ? cutOf(boosterProfile.cut) : 0;
     const boosterPay = isRefund
       ? Math.round(Number(boosterPayManual) || 0)
       : (boosterProfile
@@ -2031,7 +2034,7 @@ function NewOrderModal({ profiles, reload, flash, notify, onClose }) {
       <div className="nop-field"><label>Asignar a booster (opcional)</label>
         <select className="nop-select" value={assign} onChange={(e) => setAssign(e.target.value)}>
           <option value="">— Dejar disponible para que lo tomen —</option>
-          {boosters.map((b) => <option key={b.id} value={b.id}>{b.full_name} · corte {Math.round((b.cut || 0.5) * 100)}%</option>)}
+          {boosters.map((b) => <option key={b.id} value={b.id}>{b.full_name} · corte {Math.round(cutOf(b.cut) * 100)}%</option>)}
         </select>
         <div className="nop-mini" style={{ marginTop: 6 }}>Si asignás, el pedido va directo a "En curso" para ese booster.</div>
       </div>
@@ -2300,7 +2303,27 @@ function AdminBoosters({ orders, profiles, reload, flash, deleteUser, editUserAu
   const [noting, setNoting] = useState(null);
   const [blue, setBlue] = useState(null);
   useEffect(() => { fetchUsdRate().then(setBlue); }, []);
-  const setCut = async (p, cut) => { await supabase.from("profiles").update({ cut }).eq("id", p.id); await reload(); flash(`Corte de ${p.full_name} → ${Math.round(cut * 100)}%`); };
+  // Cambia el corte del booster. Se aplica a sus servicios EN PROCESO (se recalcula su pago);
+  // los completados (pagados o no) conservan el % con el que se hicieron.
+  const setCut = async (p, cut) => {
+    const live = orders.filter((o) => o.booster_id === p.id && o.status === "in_progress" && !o.is_refund);
+    const pct = Math.round(cut * 100);
+    if (!window.confirm(`¿Cambiar el corte de ${p.full_name} a ${pct}%?\n\n` +
+      (live.length ? `Se va a aplicar a ${live.length} servicio${live.length > 1 ? "s" : ""} en proceso (se recalcula su pago).\n` : "No tiene servicios en proceso.\n") +
+      `Los servicios ya completados mantienen el % con el que se hicieron.`)) { await reload(); return; }
+    const { error } = await supabase.from("profiles").update({ cut }).eq("id", p.id);
+    if (error) { flash("No se pudo cambiar el corte."); return; }
+    let fails = 0;
+    for (const o of live) {
+      const pay = orderBoosterPay(o, cut);
+      const { error: e2 } = await supabase.from("orders")
+        .update({ booster_pay: pay, profit: Math.round((orderAmount(o) - pay) * 100) / 100 })
+        .eq("id", o.id).eq("status", "in_progress");
+      if (e2) fails++;
+    }
+    await reload();
+    flash(`Corte de ${p.full_name} → ${pct}%` + (live.length ? ` · ${live.length - fails} servicio${live.length - fails === 1 ? "" : "s"} en proceso actualizado${live.length - fails === 1 ? "" : "s"}` : "") + (fails ? ` (${fails} con error)` : ""));
+  };
   const setStatus = async (p, status) => { await supabase.from("profiles").update({ status }).eq("id", p.id); await reload(); flash(`${p.full_name}: ${status}`); };
   const setPayCcy = async (p, ccy) => { await supabase.from("profiles").update({ pay_currency: ccy }).eq("id", p.id); await reload(); flash(`${p.full_name} cobra en ${ccy === "usd" ? "USD" : "pesos"}`); };
   const statusLabel = (s) => s === "active" ? "Habilitado" : s === "interrupted" ? "Interrumpido" : s === "disabled" ? "Deshabilitado" : s === "pending" ? "Pendiente" : s;
@@ -2326,7 +2349,7 @@ function AdminBoosters({ orders, profiles, reload, flash, deleteUser, editUserAu
               {b.status === "pending" && <option value="pending">Pendiente</option>}
             </select>
           </td>
-          <td><select className="nop-select" style={{ width: 84, padding: "6px 8px" }} value={b.cut} onChange={(e) => setCut(b, parseFloat(e.target.value))}>{[0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7].map((c) => <option key={c} value={c}>{Math.round(c * 100)}%</option>)}</select></td>
+          <td><select className="nop-select" style={{ width: 84, padding: "6px 8px" }} value={cutOf(b.cut)} onChange={(e) => setCut(b, parseFloat(e.target.value))}>{CUT_OPTIONS.map((c) => <option key={c} value={c}>{Math.round(c * 100)}%</option>)}</select></td>
           <td><select className="nop-select" style={{ width: 92, padding: "6px 8px", fontSize: 12 }} value={b.pay_currency || "ars"} onChange={(e) => setPayCcy(b, e.target.value)}><option value="ars">Pesos</option><option value="usd">USD</option></select></td>
           <td>{active.filter((o) => o.booster_id === b.id).length}</td>
           <td>{done.length}</td>
@@ -2584,12 +2607,12 @@ function OrderModal({ o, onClose, onDelete, hideProfit, onEdited, flash, profile
             const id = e.target.value; const nb = boosters.find((b) => b.id === id);
             setF2((s) => {
               const tmp = { ...o, price: Number(s.price) || 0, usd_amount: o.currency === "usd" ? (s.usd_amount === "" ? o.usd_amount : Number(s.usd_amount)) : o.usd_amount };
-              const pay = id ? (o.is_refund ? s.booster_pay : boosterPayArs(tmp, (nb && nb.cut) || 0.5, blueRate)) : "";
+              const pay = id ? (o.is_refund ? s.booster_pay : boosterPayArs(tmp, nb ? nb.cut : 0.5, blueRate)) : "";
               return { ...s, booster_id: id, booster_pay: pay };
             });
           }}>
             <option value="">— Sin asignar (vuelve a disponibles) —</option>
-            {boosters.map((b) => <option key={b.id} value={b.id}>{b.full_name} · corte {Math.round((b.cut || 0.5) * 100)}%</option>)}
+            {boosters.map((b) => <option key={b.id} value={b.id}>{b.full_name} · corte {Math.round(cutOf(b.cut) * 100)}%</option>)}
           </select>
           <div className="nop-mini" style={{ marginTop: 6 }}>Si cambiás el booster, el servicio se mueve a su perfil (desaparece del anterior). El pago se recalcula por su corte; podés ajustarlo arriba.</div>
         </div>
@@ -2679,7 +2702,7 @@ function OrderModal({ o, onClose, onDelete, hideProfit, onEdited, flash, profile
 function PayBoosterModal({ o, prof, tc, onClose, onConfirm, onUnpay }) {
   const isUsd = o.currency === "usd" && o.usd_amount != null;
   const share = Number(o.booster_pay || 0); // en la moneda del servicio
-  const cutPct = prof ? Math.round(Number(prof.cut || 0.5) * 100) : "?";
+  const cutPct = prof ? Math.round(cutOf(prof.cut) * 100) : "?";
   // Al EDITAR un pago ya hecho, precargar el monto/moneda que se había cargado.
   const already = o.booster_paid && o.booster_paid_ccy;
   const defCcy = already ? o.booster_paid_ccy : ((prof && prof.pay_currency === "usd") ? "usd" : "ars");
@@ -2823,7 +2846,7 @@ function AdminFinance({ orders, profiles, flash, reload, isSuper }) {
   const boosterPayArsEq = (o) => isUsdOrder(o) ? Math.round(Number(o.booster_pay || 0) * tc) : Number(o.booster_pay || 0);
   const payDisplay = (o) => boosterPayableText(o, (profiles || []).find((p) => p.id === o.booster_id), tc);
   const isPrev = (o) => ledgerStart && o.completed_at && new Date(o.completed_at) < new Date(ledgerStart);
-  const payPending = orders.filter((o) => o.status === "completed" && o.booster_id && !o.booster_paid && !o.booster_pay_void && o.client_name !== "Histórico")
+  const payPending = orders.filter((o) => o.status === "completed" && o.booster_id && !o.booster_paid && !o.booster_pay_void && Number(o.booster_pay || 0) > 0 && o.client_name !== "Histórico")
     .sort((a, b) => new Date(a.completed_at || 0) - new Date(b.completed_at || 0));
   // pagos eliminados (anulados): no se le pagan al booster, pero se pueden restaurar
   const payVoided = orders.filter((o) => o.status === "completed" && o.booster_id && !o.booster_paid && o.booster_pay_void && o.client_name !== "Histórico");
@@ -3308,7 +3331,7 @@ function BoosterBoard({ profile, orders, reload, flash, notify }) {
             {o.pref_times && <span><Clock size={12} style={{ verticalAlign: "-2px", marginRight: 4 }} />{o.pref_times}</span>}</div>}
           {o.notes && <p className="nop-mini" style={{ fontStyle: "italic" }}>"{o.notes}"</p>}
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginTop: "auto", paddingTop: 8, borderTop: "1px solid var(--line)" }}>
-            <div><div className="nop-mini">Tu pago ({Math.round(profile.cut * 100)}%)</div><div className="nop-display" style={{ fontSize: 18, fontWeight: 700, color: "var(--gold)" }}>{boosterPayableText({ ...o, booster_pay: orderBoosterPay(o, profile.cut) }, profile, rate)}</div></div>
+            <div><div className="nop-mini">Tu pago ({Math.round(cutOf(profile.cut) * 100)}%)</div><div className="nop-display" style={{ fontSize: 18, fontWeight: 700, color: "var(--gold)" }}>{boosterPayableText({ ...o, booster_pay: orderBoosterPay(o, profile.cut) }, profile, rate)}</div></div>
             <button className="nop-btn nop-btn-grn" onClick={() => accept(o)}><Check size={15} />Aceptar</button>
           </div>
         </div>))}</div>}
